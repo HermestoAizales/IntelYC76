@@ -135,9 +135,12 @@ void yc76_yuv420p_to_rgb24(
             int b = yval + ((uval * 1814) >> 10);
 
             /* Clamp */
-            if (r < 0) r = 0; if (r > 255) r = 255;
-            if (g < 0) g = 0; if (g > 255) g = 255;
-            if (b < 0) b = 0; if (b > 255) b = 255;
+            if (r < 0) r = 0;
+            if (r > 255) r = 255;
+            if (g < 0) g = 0;
+            if (g > 255) g = 255;
+            if (b < 0) b = 0;
+            if (b > 255) b = 255;
 
             rgb[rgb_idx++] = (uint8_t)r;
             rgb[rgb_idx++] = (uint8_t)g;

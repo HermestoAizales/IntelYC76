@@ -13,7 +13,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <libusb-1.0/libusb.h>
 #include "yc76.h"
+
+/* Forward declarations */
+int yc76_find_device(yc76_dev_t *dev);
+int yc76_init_device(yc76_dev_t *dev);
+int yc76_reg_read(yc76_dev_t *dev, uint8_t reg, uint8_t *buf, size_t len);
+int yc76_set_brightness(yc76_dev_t *dev, uint8_t val);
+int yc76_set_contrast(yc76_dev_t *dev, uint8_t val);
+int yc76_set_saturation(yc76_dev_t *dev, uint8_t val);
+int yc76_set_sharpness(yc76_dev_t *dev, uint8_t val);
+int yc76_set_whitebalance(yc76_dev_t *dev, uint8_t val);
+int yc76_set_mode(yc76_dev_t *dev, uint8_t mode_index);
+int yc76_set_stream(yc76_dev_t *dev, int on);
+int yc76_process_events(yc76_dev_t *dev);
+void yc76_close(yc76_dev_t *dev);
 
 /* Flag for clean shutdown on Ctrl+C */
 static volatile int g_running = 1;
@@ -72,28 +87,28 @@ static int cmd_info(void)
 
     printf("\n=== Register Dump ===\n\n");
 
-    ret = yc76_reg_read(&dev, YC76_REG_WHITEBAL, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_WHITEBAL, &val, 1);
     printf("  White Balance  (0x01): %u\n", val);
 
-    ret = yc76_reg_read(&dev, YC76_REG_BRIGHTNESS, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_BRIGHTNESS, &val, 1);
     printf("  Brightness     (0x02): %u\n", val);
 
-    ret = yc76_reg_read(&dev, YC76_REG_SHARPNESS, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_SHARPNESS, &val, 1);
     printf("  Sharpness      (0x03): %u\n", val);
 
-    ret = yc76_reg_read(&dev, YC76_REG_CONTRAST, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_CONTRAST, &val, 1);
     printf("  Contrast       (0x04): %u\n", val);
 
-    ret = yc76_reg_read(&dev, YC76_REG_SATURATION, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_SATURATION, &val, 1);
     printf("  Saturation     (0x05): %u\n", val);
 
-    ret = yc76_reg_read(&dev, YC76_REG_MODE, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_MODE, &val, 1);
     printf("  Mode           (0x08): 0x%02x\n", val);
 
-    ret = yc76_reg_read(&dev, YC76_REG_STREAM, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_STREAM, &val, 1);
     printf("  Stream         (0x0B): %u\n", val);
 
-    ret = yc76_reg_read(&dev, YC76_REG_BOOT_STATUS, &val);
+    ret = yc76_reg_read(&dev, YC76_REG_BOOT_STATUS, &val, 1);
     printf("  Boot Status    (0x10): %u (%s)\n", val,
            val == 3 ? "READY" : "NOT READY");
 
@@ -187,8 +202,6 @@ static int cmd_capture(int argc, char **argv)
     yc76_dev_t dev;
     int ret;
     const char *filename = "capture.raw";
-    uint8_t frame_buf[320 * 240 * 3 / 2 + YC76_HEADER_SIZE];
-
     if (argc > 0) filename = argv[0];
 
     ret = yc76_find_device(&dev);
@@ -305,7 +318,7 @@ static void print_usage(void)
     printf("  saturation    0-9   (default: 4)\n");
     printf("  sharpness     0-9   (default: 4)\n");
     printf("  whitebalance  0-33  (default: 25)\n");
-    printf("  mode          0-%d  (see 'info' command)\n", YC76_NUM_MODES - 1);
+    printf("  mode          0-%ld  (see 'info' command)\n", (long)YC76_NUM_MODES - 1);
 }
 
 /* ========================================================================

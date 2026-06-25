@@ -202,12 +202,13 @@ int yc76_init_device(yc76_dev_t *dev)
     #ifdef _WIN32
         Sleep(YC76_BOOT_WAIT_MS);
     #else
-        usleep(YC76_BOOT_WAIT_MS * 1000);
+        #include <unistd.h>
+        usleep((useconds_t)YC76_BOOT_WAIT_MS * 1000);
     #endif
 
     /* Poll boot status register */
     for (i = 0; i < YC76_BOOT_MAX_POLL; i++) {
-        ret = yc76_reg_read(dev, YC76_REG_BOOT_STATUS, &status);
+        ret = yc76_reg_read(dev, YC76_REG_BOOT_STATUS, &status, 1);
         if (ret != YC76_OK) {
             fprintf(stderr, "Failed to read boot status\n");
             return ret;
