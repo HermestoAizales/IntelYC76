@@ -1,0 +1,45 @@
+; yc76.inf - WinUSB driver installation for Intel YC76 Digital Color Camera
+;
+; Install: Right-click → Install
+; Or: pnputil /add-driver yc76.inf /install
+;
+; This replaces the default USB driver with WinUSB, allowing
+; libusb/user-mode applications to access the camera directly.
+
+[Version]
+Signature="$Windows NT$"
+Class=USB
+ClassGuid={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%ManufacturerName%
+CatalogFile=yc76.cat
+DriverVer=06/25/2026,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName%=USB_Install, USB\VID_04C8&PID_0720
+
+[USB_Include]
+Include=winusb.inf
+Needs=WINUSB.NT
+
+[USB_Install]
+Include=winusb.inf
+Needs=WINUSB.NT
+
+[USB_Install.Services]
+Include=winusb.inf
+Needs=WINUSB.NT.Services
+
+[USB_Install.HW]
+AddReg=DevAddReg
+
+[DevAddReg]
+; Device Interface GUID for libusb access
+HKR,,"DeviceInterfaceGUIDs",0x10000,"{E35D8B60-1B4C-4E8A-9B2F-7C3A1D5E6F8A}"
+
+[Strings]
+ManufacturerName="Intel YC76 Project"
+DeviceName="Intel YC76 Digital Color Camera"

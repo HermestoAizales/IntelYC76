@@ -70,8 +70,7 @@ static int cmd_info(void)
 {
     yc76_dev_t dev;
     int ret;
-    uint8_t val;
-
+    uint8_t val_buf[2];
     ret = yc76_find_device(&dev);
     if (ret != YC76_OK) {
         fprintf(stderr, "No " YC76_NAME " found.\n");
@@ -86,31 +85,30 @@ static int cmd_info(void)
     }
 
     printf("\n=== Register Dump ===\n\n");
+    ret = yc76_reg_read(&dev, YC76_REG_WHITEBAL, val_buf, 2);
+    printf("  White Balance  (0x01): %u\n", val_buf[0]);
 
-    ret = yc76_reg_read(&dev, YC76_REG_WHITEBAL, &val, 1);
-    printf("  White Balance  (0x01): %u\n", val);
+    ret = yc76_reg_read(&dev, YC76_REG_BRIGHTNESS, val_buf, 2);
+    printf("  Brightness     (0x02): %u\n", val_buf[0]);
 
-    ret = yc76_reg_read(&dev, YC76_REG_BRIGHTNESS, &val, 1);
-    printf("  Brightness     (0x02): %u\n", val);
+    ret = yc76_reg_read(&dev, YC76_REG_SHARPNESS, val_buf, 2);
+    printf("  Sharpness      (0x03): %u\n", val_buf[0]);
 
-    ret = yc76_reg_read(&dev, YC76_REG_SHARPNESS, &val, 1);
-    printf("  Sharpness      (0x03): %u\n", val);
+    ret = yc76_reg_read(&dev, YC76_REG_CONTRAST, val_buf, 2);
+    printf("  Contrast       (0x04): %u\n", val_buf[0]);
 
-    ret = yc76_reg_read(&dev, YC76_REG_CONTRAST, &val, 1);
-    printf("  Contrast       (0x04): %u\n", val);
+    ret = yc76_reg_read(&dev, YC76_REG_SATURATION, val_buf, 2);
+    printf("  Saturation     (0x05): %u\n", val_buf[0]);
 
-    ret = yc76_reg_read(&dev, YC76_REG_SATURATION, &val, 1);
-    printf("  Saturation     (0x05): %u\n", val);
+    ret = yc76_reg_read(&dev, YC76_REG_MODE, val_buf, 2);
+    printf("  Mode           (0x08): 0x%02x\n", val_buf[0]);
 
-    ret = yc76_reg_read(&dev, YC76_REG_MODE, &val, 1);
-    printf("  Mode           (0x08): 0x%02x\n", val);
+    ret = yc76_reg_read(&dev, YC76_REG_STREAM, val_buf, 2);
+    printf("  Stream         (0x0B): %u\n", val_buf[0]);
 
-    ret = yc76_reg_read(&dev, YC76_REG_STREAM, &val, 1);
-    printf("  Stream         (0x0B): %u\n", val);
-
-    ret = yc76_reg_read(&dev, YC76_REG_BOOT_STATUS, &val, 1);
-    printf("  Boot Status    (0x10): %u (%s)\n", val,
-           val == 3 ? "READY" : "NOT READY");
+    ret = yc76_reg_read(&dev, YC76_REG_BOOT_STATUS, val_buf, 2);
+    printf("  Boot Status    (0x10): %u (%s)\n", val_buf[0],
+           val_buf[0] == 3 ? "READY" : "NOT READY");
 
     printf("\n=== Available Modes ===\n\n");
     for (int i = 0; i < (int)YC76_NUM_MODES; i++) {
@@ -137,7 +135,6 @@ static int cmd_set(int argc, char **argv)
     int ret;
     char *name, *val_str;
     int val;
-
     if (argc < 1) {
         fprintf(stderr, "Usage: yc76ctl set <name=value>\n");
         fprintf(stderr, "Controls: brightness, contrast, saturation, sharpness, whitebalance, mode\n");

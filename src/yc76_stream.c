@@ -28,12 +28,14 @@ typedef struct {
     uint8_t   current_frame_num;
 } frame_assembler_t;
 
-static frame_assembler_t g_frame;
+static frame_assembler_t g_frame = { .buf = NULL, .used = 0, .capacity = 0, .frame_in_progress = 0, .current_frame_num = 0 };
 
 int yc76_frame_init(void)
 {
-    g_frame.buf = malloc(FRAME_BUF_SIZE);
-    if (!g_frame.buf) return -1;
+    if (!g_frame.buf) {
+        g_frame.buf = calloc(1, FRAME_BUF_SIZE);
+        if (!g_frame.buf) return -1;
+    }
     g_frame.capacity = FRAME_BUF_SIZE;
     g_frame.used = 0;
     g_frame.frame_in_progress = 0;

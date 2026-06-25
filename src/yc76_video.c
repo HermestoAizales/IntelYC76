@@ -139,6 +139,37 @@ void yc76_yuv420p_to_rgb24(
 }
 
 /* ========================================================================
+ * YUV420P → YUY2 (for DirectShow)
+ * ======================================================================== */
+
+/**
+ * Convert YUV420 planar to YUY2 interleaved.
+ * YUY2: [Y0][Cb][Y1][Cr] per 2-pixel macro-pixel.
+ * This is the most widely supported format in Windows DirectShow.
+ */
+int yc76_yuv420p_to_yuy2(
+    const uint8_t *y_plane, const uint8_t *u_plane, const uint8_t *v_plane,
+    uint8_t *dst, uint16_t width, uint16_t height)
+{
+    uint32_t i, j;
+    uint32_t dst_idx = 0;
+
+    for (j = 0; j < height; j++) {
+        for (i = 0; i < width; i += 2) {
+            uint32_t y_idx = j * width + i;
+            uint32_t uv_idx = (j / 2) * (width / 2) + (i / 2);
+
+            dst[dst_idx++] = y_plane[y_idx];
+            dst[dst_idx++] = u_plane[uv_idx];
+            dst[dst_idx++] = y_plane[y_idx + 1];
+            dst[dst_idx++] = v_plane[uv_idx];
+        }
+    }
+
+    return 0;
+}
+
+/* ========================================================================
  * File Save (raw frames for debugging)
  * ======================================================================== */
 

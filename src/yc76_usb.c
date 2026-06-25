@@ -171,19 +171,19 @@ int yc76_find_device(yc76_dev_t *dev)
         return YC76_ERR_NO_DEVICE;
     }
 
-    /* Claim interface */
-    ret = libusb_set_auto_detach_kernel_driver(dev->handle, 1);
-    if (ret < 0) {
-        /* Fallback: manual detach */
-        if (libusb_kernel_driver_active(dev->handle, 0)) {
-            ret = libusb_detach_kernel_driver(dev->handle, 0);
-            if (ret < 0) {
-                fprintf(stderr, "Failed to detach kernel driver: %s\n",
-                        libusb_error_name(ret));
-            }
+    /* Detach kernel driver if active (manual, not auto) */
+    if (libusb_kernel_driver_active(dev->handle, 0)) {
+        ret = libusb_detach_kernel_driver(dev->handle, 0);
+        if (ret < 0) {
+            fprintf(stderr, "Warning: failed to detach kernel driver: %s\n",
+                    libusb_error_name(ret));
+            /* Continue anyway — might already be detached */
+        } else {
+            usleep(100000); /* 100ms for driver unload to settle */
         }
     }
 
+    /* Claim interface */
     ret = libusb_claim_interface(dev->handle, 0);
     if (ret < 0) {
         fprintf(stderr, "Failed to claim interface: %s\n",
@@ -221,12 +221,16 @@ int yc76_init_device(yc76_dev_t *dev)
 
     /* Poll boot status register */
     for (i = 0; i < YC76_BOOT_MAX_POLL; i++) {
-        ret = yc76_reg_read(dev, YC76_REG_BOOT_STATUS, &status, 1);
-        if (ret != YC76_OK) {
-            fprintf(stderr, "Failed to read boot status (ret=%d)\n", ret);
-            fprintf(stderr, "  dev=%p dev->handle=%p\n", (void*)dev, (void*)dev->handle);
-            return ret;
+        uint8_t buf[2];
+        ret = libusb_control_transfer(dev->handle,
+            LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE | LIBUSB_ENDPOINT_IN,
+            0x03, 0, YC76_REG_BOOT_STATUS, buf, 2, YC76_TIMEOUT_MS);
+        if (ret < 0) {
+            fprintf(stderr, "Failed to read boot status (ret=%d = %s)\n",
+                    ret, libusb_error_name(ret));
+            return YC76_ERR_USB;
         }
+        status = buf[0];
 
         printf("  Poll %d: reg 0x10 = 0x%02x\n", i, status);
 
