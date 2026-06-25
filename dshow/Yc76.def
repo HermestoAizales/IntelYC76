@@ -1,0 +1,9 @@
+; Yc76.def - DirectShow filter DLL exports
+
+LIBRARY yc76filter.dll
+
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE
