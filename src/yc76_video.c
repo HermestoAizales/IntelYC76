@@ -15,14 +15,14 @@
  * ======================================================================== */
 
 /**
- * Convert KONICA420 frame to separate YUV planes.
+ * Convert raw YUV420 frame to separate YUV planes.
  *
- * Input: frame_data (960-byte header + YUV data)
+ * Input: frame_data (pure YUV420 planar, NO header)
  * Output: y_dst, u_dst, v_dst (pre-allocated planes)
  *
  * Returns: 0 on success, -1 on error
  */
-int yc76_konica420_to_yuv420p(
+int yc76_yuv420p_to_planes(
     const uint8_t *frame_data, size_t frame_len,
     uint8_t *y_dst, uint8_t *u_dst, uint8_t *v_dst,
     uint16_t width, uint16_t height)
@@ -33,19 +33,13 @@ int yc76_konica420_to_yuv420p(
     if (!frame_data || !y_dst || !u_dst || !v_dst)
         return -1;
 
-    if (frame_len < YC76_HEADER_SIZE)
-        return -1;
+    y_size = (uint32_t)width * height;
+    uv_size = (uint32_t)(width / 2) * (height / 2);
 
-    /* Strip 960-byte header */
-    src = frame_data + YC76_HEADER_SIZE;
-    frame_len -= YC76_HEADER_SIZE;
-
-    y_size = width * height;
-    uv_size = (width / 2) * (height / 2);
-
-    /* Verify we have enough data */
     if (frame_len < y_size + 2 * uv_size)
         return -1;
+
+    src = frame_data;
 
     /* Copy Y plane */
     memcpy(y_dst, src, y_size);
@@ -62,10 +56,10 @@ int yc76_konica420_to_yuv420p(
 }
 
 /**
- * Convert KONICA420 to interleaved YV12 (for DirectShow/SDL)
- * YV12 = Y + V + U (note: V before U, unlike YUV420P which is Y + U + V)
+ * Convert raw YUV420 to interleaved YV12 (for DirectShow/SDL)
+ * YV12 = Y plane + V plane + U plane (V before U, unlike YUV420P which is Y + U + V)
  */
-int yc76_konica420_to_yv12(
+int yc76_yuv420p_to_yv12(
     const uint8_t *frame_data, size_t frame_len,
     uint8_t *dst, uint16_t width, uint16_t height)
 {
@@ -76,14 +70,9 @@ int yc76_konica420_to_yv12(
     if (!frame_data || !dst)
         return -1;
 
-    if (frame_len < YC76_HEADER_SIZE)
-        return -1;
-
-    src = frame_data + YC76_HEADER_SIZE;
-    frame_len -= YC76_HEADER_SIZE;
-
-    y_size = width * height;
-    uv_size = (width / 2) * (height / 2);
+    src = frame_data;
+    y_size = (uint32_t)width * height;
+    uv_size = (uint32_t)(width / 2) * (height / 2);
 
     if (frame_len < y_size + 2 * uv_size)
         return -1;

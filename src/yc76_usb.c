@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <libusb-1.0/libusb.h>
 #include "yc76.h"
 
@@ -171,6 +172,18 @@ int yc76_find_device(yc76_dev_t *dev)
     }
 
     /* Claim interface */
+    ret = libusb_set_auto_detach_kernel_driver(dev->handle, 1);
+    if (ret < 0) {
+        /* Fallback: manual detach */
+        if (libusb_kernel_driver_active(dev->handle, 0)) {
+            ret = libusb_detach_kernel_driver(dev->handle, 0);
+            if (ret < 0) {
+                fprintf(stderr, "Failed to detach kernel driver: %s\n",
+                        libusb_error_name(ret));
+            }
+        }
+    }
+
     ret = libusb_claim_interface(dev->handle, 0);
     if (ret < 0) {
         fprintf(stderr, "Failed to claim interface: %s\n",
@@ -195,35 +208,34 @@ int yc76_init_device(yc76_dev_t *dev)
     int i;
 
     printf("Initializing " YC76_NAME "...\n");
-    printf("Waiting for chip boot (%d ms)...\n", YC76_BOOT_WAIT_MS);
 
-    /* Wait for chip boot */
+    /* Note: We do NOT reset the device here because libusb_reset_device
+     * invalidates the device handle. The camera should already be in
+     * a clean state from the kernel driver being detached.
+     * If needed, the caller should reset before calling init.
+     */
+
+    printf("Waiting for chip boot (%d ms)...\n", YC76_BOOT_WAIT_MS);
     fflush(stdout);
-    #ifdef _WIN32
-        Sleep(YC76_BOOT_WAIT_MS);
-    #else
-        #include <unistd.h>
-        usleep((useconds_t)YC76_BOOT_WAIT_MS * 1000);
-    #endif
+    usleep((useconds_t)YC76_BOOT_WAIT_MS * 1000);
 
     /* Poll boot status register */
     for (i = 0; i < YC76_BOOT_MAX_POLL; i++) {
         ret = yc76_reg_read(dev, YC76_REG_BOOT_STATUS, &status, 1);
         if (ret != YC76_OK) {
-            fprintf(stderr, "Failed to read boot status\n");
+            fprintf(stderr, "Failed to read boot status (ret=%d)\n", ret);
+            fprintf(stderr, "  dev=%p dev->handle=%p\n", (void*)dev, (void*)dev->handle);
             return ret;
         }
+
+        printf("  Poll %d: reg 0x10 = 0x%02x\n", i, status);
 
         if (status == YC76_BOOT_READY) {
             printf("Chip ready (status=0x%02x)\n", status);
             break;
         }
 
-        #ifdef _WIN32
-            Sleep(YC76_BOOT_POLL_MS);
-        #else
-            usleep(YC76_BOOT_POLL_MS * 1000);
-        #endif
+        usleep(YC76_BOOT_POLL_MS * 1000);
     }
 
     if (status != YC76_BOOT_READY) {

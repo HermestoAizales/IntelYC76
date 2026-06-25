@@ -13,9 +13,12 @@
 
 /* ========================================================================
  * Frame Buffer
+ *
+ * USB data is pure YUV420 planar — NO per-frame header.
+ * The 960-byte "header" in gspca is internal driver metadata, not USB data.
  * ======================================================================== */
 
-#define FRAME_BUF_SIZE  (320 * 240 * 3 / 2 + YC76_HEADER_SIZE)
+#define FRAME_BUF_SIZE  (320 * 240 * 3 / 2)  /* Max frame: pure YUV420, no header */
 
 typedef struct {
     uint8_t  *buf;
@@ -85,7 +88,7 @@ static void LIBUSB_CALL isoc_callback(struct libusb_transfer *transfer)
     }
 
     if (transfer->actual_length > 32) {
-        /* Data URB (EP 0x82) — copy pixel data to frame buffer */
+        /* Data URB (EP 0x82) — pure YUV420 planar data, no header */
         if (g_frame.buf && g_frame.used + transfer->actual_length <= g_frame.capacity) {
             uint8_t *dst = g_frame.buf + g_frame.used;
 

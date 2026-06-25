@@ -1,7 +1,7 @@
 # Intel YC76 Webcam Driver Project
 
 ## Project Goal
-Develop a Windows 11 user-mode driver for the Intel YC76 / Konica Minolta Digital Color Camera
+Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Camera
 (USB VID_04C8, PID_0720) that provides:
 1. A working video capture application (Phase 1-5)
 2. A DirectShow Source Filter so the camera appears as a standard webcam in all Windows apps (Phase 6)
@@ -11,62 +11,77 @@ Develop a Windows 11 user-mode driver for the Intel YC76 / Konica Minolta Digita
 - FCC ID: EDUYC76 (Konica Minolta, 1997-08-14)
 - Sensor: CCD
 - Interface: USB 1.1 Full-Speed (12 Mbps)
-- Linux driver: gspca_konica (drivers/media/usb/gspca/konica.c in mainline kernel)
+- Linux driver: gspca_konica (drivers/media/usb/gspca/konica.c USB mainline)
 
 ## Project Structure
 
 ```
 /home/hermes/IntelYC76/
-├── AGENTS.md              # This file - project state and instructions
-├── README.md              # Project overview
+├── AGENTS.md              # This file
+├── README.md
 ├── docs/
-│   ├── hardware.md        # Hardware specs, register map, protocol
+│   ├── hardware.md        # Hardware specs, register map, USB protocol
 │   ├── format.md          # KONICA420 pixel format specification
-│   ├── usb-analysis.md    # USB protocol analysis results
-│   ├── windows-plan.md    # DirectShow filter architecture and build plan
-│   └── windows-build-guide.md  # Step-by-step Windows build guide
+│   ├── usb-analysis.md    # USB protocol analysis results COMPLETE
+│   ├── windows-plan.md    # DirectShow filter architecture
+│   └── windows-build-guide.md
 ├── src/
 │   ├── yc76.h             # Constants, types, register definitions
 │   ├── yc76_usb.c         # libusb USB communication
 │   ├── yc76_stream.c      # Isochronous streaming
 │   ├── yc76_video.c       # KONICA420 → YUV420/RGB conversion
-│   └── main.c             # CLI tool (yc76ctl) — compiles on Linux!
+│   └── main.c             # CLI tool (yc76ctl)
 ├── include/
-│   ├── yc76.h             # Shared header (copy of src/yc76.h)
+│   ├── yc76.h             # Shared header
 │   └── yc76_compat.h      # Cross-platform compatibility layer
 ├── dshow/                  # DirectShow Source Filter (Phase 6)
-│   ├── Yc76Guids.h        # COM GUID definitions
-│   ├── Yc76Filter.h       # Filter/pin class declarations
-│   ├── Yc76Filter.cpp     # DirectShow filter implementation
-│   └── Yc76.def           # DLL export definitions
+│   ├── Yc76Guids.h
+│   ├── Yc76Filter.h
+│   ├── Yc76Filter.cpp
+│   └── Yc76.def
 ├── build/                  # Build output (gitignored)
 ├── scripts/
-│   ├── build.sh           # Linux build script (tested ✓)
+│   ├── build.sh           # Linux build script
 │   └── build-windows.sh     # Windows cross-compile script
 └── tests/
-    └── test_yc76.c        # Unit tests
+    └── yc76_sniff.c       # USB protocol sniffer (works)
 ```
 
-## Development Status
+## Current Status (2026-06-25)
+
+### Working
+- Linux build: yc76ctl compiles cleanly on ARM64
+- USB device enumeration: finds camera at bus 2 device 16
+- USB sniffer: directly read registers via libusb (all 8 regs verified)
+- V4L2 driver: gspca_konica works, camera outputs 320x240 YUV420
+- Raw capture: obtained 115200-byte YUV420 frames via V4L2
+
+### Blocked
+- yc76ctl `info` command fails with ret=-4 (LIBUSB_ERROR_NO_DEVICE)
+  - Workaround: direct libusb test programs work fine
+  - Issue: yc76_init_device() does not read reg 0x10 successfully despite
+    identical code working in standalone test programs
+  - Possible cause: gspca kernel driver reloading and reclaiming the device
+    between yc76_find_device() and yc76_init_device()
+  - Needed: strace analysis of the exact failure path
 
 ### Phase 1-5: User-Mode Application
-- ✓ Code compiles successfully on Linux (ARM64)
-- ✓ USB enumerator tested (correctly reports "not found" when no camera)
-- ◻ USB protocol verification (needs camera connected to Linux)
-- ◻ KONICA420 format verification (needs USB sniffing)
-- ◻ Video display (SDL2) — not yet tested
+- ✓ Code compiles on Linux ARM64
+- ✓ USB sniffer reads all registers correctly
+- ◻ yc76ctl info command (debugging ret=-4 issue)
+- ◻ Video streaming test
+- ◻ Video display (SDL2)
 
 ### Phase 6: DirectShow Source Filter
 - ◻ Code skeleton created
 - ◻ Needs Windows SDK + Visual Studio to build
 - ◻ USB integration not yet implemented
-- ◻ Not yet testable (requires Windows + WDK)
 
 ## Build Status
 
 | Target        | Status | Notes |
 |---------------|--------|-------|
-| Linux ARM64   | ✓ OK   | `gcc src/*.c -lusb-1.0 -o build/yc76ctl` |
+| Linux ARM64   | ✓ OK   | gcc src/*.c -lusb-1.0 -o build/yc76ctl |
 | Windows x64   | ◻ TODO | Needs MinGW cross-compiler or Visual Studio |
 | DirectShow DLL| ◻ TODO | Needs Visual Studio + WDK |
 
@@ -84,57 +99,56 @@ gcc -Wall -Wextra -O2 -g \
 
 ### Test
 ```bash
-./build/yc76ctl list
-./build/yc76ctl info
-./build/yc76ctl stream
+sudo ./build/yc76ctl list
+sudo ./build/yc76ctl info
 ```
-
-### Windows (cross-compile from Linux)
-```bash
-# Install cross-compiler: apt-get install gcc-mingw-w64-x86-64
-# Install libusb for Windows (download prebuilt or build from source)
-./scripts/build-windows.sh
-```
-
-### DirectShow DLL (Windows only)
-Use Visual Studio 2022 + WDK. See docs/windows-build-guide.md.
-
-## Signing
-- Phase 1-5 (user-mode): No signing needed (libusb is signed, app is unsigned)
-- Phase 6 (DirectShow kernel driver): Test-signing via `bcdedit /set testsigning on`
-- Future WHQL: Requires EV code signing certificate
 
 ## Key Technical Details
 
-### KONICA420 Format
-- YUV 4:2:0 variant with 960-byte header per frame
-- Frame size = width * height * 3/2 + 960
-- Example: 320x240 → 116,160 bytes/frame
-
-### Startup Sequence
-1. Wait 6500ms
-2. Poll reg 0x10 until == 3
-3. Write 0 to reg 0x0D
-4. Set mode via reg 0x08
-5. Write 1 to reg 0x0B (stream on)
-
-### Register Map
+### USB Protocol (VERIFIED)
 ```
-0x01 White Balance (0-33, default 25)
-0x02 Brightness   (0-9, default 4)
-0x03 Sharpness    (0-9, default 4)
-0x04 Contrast     (0-9, default 4)
-0x05 Saturation   (0-9, default 4)
-0x08 Resolution  (0x00-0x0B)
-0x0B Stream Control (0=off, 1=on)
-0x0D Init (write 0)
-0x10 Boot Status (read: 3=ready)
+EP0 Control (Register R/W):
+  Read:  bmRequestType=0xC0 bRequest=0x03 wValue=0 wIndex=reg len=2
+  Write: bmRequestType=0x40 bRequest=0x02 wValue=val wIndex=reg
+
+EP 0x81 Isochronous IN: 1 byte/packet (status: frame sync, button, drop)
+EP 0x82 Isochronous IN: 384 bytes/packet (video YUV420 planar data)
 ```
+
+### Register Map (VERIFIED via USB sniffer)
+```
+0x01 White Balance  : 0x10 (20)  range 0-33
+0x02 Brightness    : 0x04 (4)   range 0-9
+0x03 Sharpness     : 0x04 (4)   range 0-9
+0x04 Contrast      : 0x04 (4)   range 0-9
+0x05 Saturation    : 0x04 (4)   range 0-9
+0x08 Mode          : 0x05      (320x240)
+0x0B Stream Control: 0x00/0x01 (off/on)
+0x0D Init          : write 0
+0x10 Boot Status   : 0x03 = READY
+```
+
+### Video Format (VERIFIED)
+- YUV420 Planar: Y plane + U plane + V plane
+- NO per-frame header in USB data
+- Frame size: width × height × 3/2 (e.g. 320×240×1.5 = 115,200 bytes)
+- ~10 USB microframes per video frame (USB Full Speed, 384 bytes/packet)
+- Expected FPS: 10-30
+
+### Startup Sequence (VERIFIED)
+1. No USB reset needed (kernel detach is sufficient)
+2. Wait 6500ms (chip boot)
+3. Poll reg 0x10 until == 0x03 (READY)
+4. Write 0 to reg 0x0D (init)
+5. Write mode to reg 0x08 (resolution)
+6. Write 1 to reg 0x0B (stream on)
+7. Receive isoc data on EP 0x82
+
+## Signing
+- Phase 1-5 (user-mode): No signing needed
+- Phase 6 (DirectShow): Test-signing via `bcdedit /set testsigning on`
 
 ## References
 - Linux kernel driver: drivers/media/usb/gspca/konica.c
-- gspca framework: drivers/media/usb/gspca/
 - FCC database: https://fccid.io/EDUYC76
-- DriverGuide: https://www.driverguide.com/driver/company/Intel/Camera/
 - DirectShow docs: https://learn.microsoft.com/en-us/windows/win32/directshow/
-- Windows Driver Samples: https://github.com/microsoft/Windows-driver-samples

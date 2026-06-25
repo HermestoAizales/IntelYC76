@@ -82,7 +82,7 @@
 #define YC76_PACKETS_PER_URB 32
 
 /* KONICA420 Format Constants */
-#define YC76_HEADER_SIZE     960     /* Per-frame header size */
+/* No header — USB data is pure YUV420 planar */
 
 /* Resolution Mode Configuration */
 typedef struct {
