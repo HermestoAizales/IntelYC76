@@ -361,9 +361,9 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   watch item - the guard converts it from a hang into a bounded EOS.
   Built IN PLACE (no player held the DLL; registered path = build
   output), build green (only known warnings), smoke_test 0
-  failures, smoke_policy 0 failures. Awaiting user re-test: OBS
-  320x240 + 176x144 switching + clean shutdown (no AppHangB1),
-  VLC/MPC-BE regression.
+  failures, smoke_policy 0 failures. User re-test PASSED
+  2026-12-10 ("schein ok - commit!"): stable live video, clean
+  shutdown, no AppHangB1. FINAL commit follows.
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),
