@@ -48,7 +48,13 @@
 
 #define YC76_SAT_MIN         0
 #define YC76_SAT_MAX         9
-#define YC76_SAT_DEFAULT     4
+/* Saturation default lowered 4 -> 2 (2026-12-10 register sweep):
+   the CCD's chroma sits off-register on high-contrast edges, so the
+   orange/teal fringing in every player screenshot scales with the
+   saturation register (measured: reg 0x05 v0 ~neutral, v9 max chroma;
+   renders at v2 show roughly half the fringe amplitude of v4).
+   Players can still raise it via IAMVideoProcAmp saturation. */
+#define YC76_SAT_DEFAULT     2
 
 #define YC76_SHARP_MIN       0
 #define YC76_SHARP_MAX       9

@@ -1460,6 +1460,18 @@ HRESULT Yc76Pin::OnThreadCreate(void)
         Yc76Log("OTC 4: default mode %d set", (int)YC76_DEFAULT_MODE);
     }
 
+    /* 3b. Push the VPA control defaults into the chip. Players only
+       QUERY ProcAmp defaults (GetRange/Get); they never write them, so
+       without this the camera keeps whatever a previous experiment left
+       behind and the first image contradicts the documented defaults.
+       Register writes before stream-on are safe; the off->write->on
+       sequence in VpaSet() is only needed while isoc URBs are in flight. */
+    for (size_t vi = 0; vi < sizeof(YC76_VPA_RANGES) / sizeof(YC76_VPA_RANGES[0]); vi++) {
+        yc76_reg_write(&m_dev, (uint8_t)YC76_VPA_RANGES[vi].def,
+                       YC76_VPA_RANGES[vi].reg);
+    }
+    Yc76Log("OTC 4b: VPA defaults applied");
+
     /* 4. Start the hardware stream */
     ret = yc76_set_stream(&m_dev, 1);
     if (ret != YC76_OK) {

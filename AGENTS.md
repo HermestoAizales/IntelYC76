@@ -110,6 +110,20 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   same complementary orange/teal edge fringe). 160x136 @ 11 fps is the
   webcam-like default; 320x240 stays one registry value away
   (HKCU\Software\YC76Webcam\Resolution = 2).
+- Register sweeps 2026-12-10 (tests/wb_sweep.c, gspca off->write->on per
+  step): white-balance reg 0x01 has almost NO chroma effect (U 124.5-125.2,
+  V 127.2-129.1 across 0-32) - it is NOT the color-cast lever. Brightness
+  reg 0x02 is luma gain only (v9: meanY 88.5 vs ~50 at v0-6). Saturation
+  reg 0x05 IS the chroma-amplitude knob (v0 ~neutral U 127.3/V 127.9, v9
+  max chroma); renders show the orange/teal edge fringing scales with it,
+  so YC76_SAT_DEFAULT lowered 4 -> 2 (halves fringe; VPA can raise it).
+- Register writes WHILE isoc URBs are in flight stall frame assembly (first
+  wb_sweep run hung: isoc callback fired, no frame callback ever) - confirms
+  the off->write->on sequence requirement (gspca sd_s_ctrl, filter VpaSet).
+- OnThreadCreate step 3b now writes all five VPA defaults into the chip at
+  init ("OTC 4b: VPA defaults applied"): players only QUERY ProcAmp defaults
+  (GetRange/Get), they never write them, so hardware kept stale experiment
+  values and contradicted the documented defaults.
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),

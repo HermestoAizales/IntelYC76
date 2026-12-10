@@ -48,7 +48,9 @@
 
 #define YC76_SAT_MIN         0
 #define YC76_SAT_MAX         9
-#define YC76_SAT_DEFAULT     4
+/* See include/yc76.h: saturation default 2 (fringe mitigation,
+   2026-12-10 register sweep); keep both headers in sync. */
+#define YC76_SAT_DEFAULT     2
 
 #define YC76_SHARP_MIN       0
 #define YC76_SHARP_MAX       9
