@@ -769,6 +769,14 @@ STDMETHODIMP Yc76Pin::SetFormat(AM_MEDIA_TYPE *pmt)
 
     if (width <= 0 || height <= 0) return E_INVALIDARG;
 
+    /* 2026-12-10: this face had NO logging - the 2026 quartz / VLC
+       negotiated 320x240 YV12 through it invisibly (yc76.log showed
+       only the 1999-face KS category probes, then OTC 320x240 fmt=1).
+       Log every request so the negotiation is traceable. Shared by
+       both stream-config faces (C6E13340 2026 + classic slots). */
+    Yc76Log("streamconfig SetFormat %dx%d fps=%d fmt=%d",
+            width, height, fps, formatIndex);
+
     ApplyFormat(width, height, fps, formatIndex);
 
     return S_OK;
@@ -778,6 +786,7 @@ STDMETHODIMP Yc76Pin::GetFormat(AM_MEDIA_TYPE **ppmt)
 {
     if (!ppmt) return E_POINTER;
 
+    Yc76Log("streamconfig2026 GetFormat");
     CAutoLock lock(&m_csQueue);
     *ppmt = CreateMediaType(&m_mt);
     return *ppmt ? S_OK : E_OUTOFMEMORY;
@@ -788,6 +797,8 @@ STDMETHODIMP Yc76Pin::GetNumberOfCapabilities(int *piCount, int *piSize)
     if (!piCount || !piSize) return E_POINTER;
     *piCount = YC76_NUM_RESOLUTIONS * YC76_NUM_FORMATS;
     *piSize = sizeof(VIDEO_STREAM_CONFIG_CAPS);
+    Yc76Log("streamconfig2026 GetNumberOfCapabilities -> %d",
+            YC76_NUM_RESOLUTIONS * YC76_NUM_FORMATS);
     return S_OK;
 }
 
@@ -805,13 +816,40 @@ STDMETHODIMP Yc76Pin::GetStreamCaps(int iIndex, AM_MEDIA_TYPE **ppmt, BYTE *pSCC
     *ppmt = CreateMediaType(&m_mt);
     if (!*ppmt) return E_OUTOFMEMORY;
 
+    /* Per-entry media type fields (2026-12-10 fix): CreateMediaType
+       copies the CURRENT m_mt, so without this overwrite biBitCount /
+       biCompression / biSizeImage / rcSource / lSampleSize still
+       described the current format - a 2026 stack sizing sample
+       buffers from them saw wrong numbers for every entry but the
+       current one. */
     VIDEOINFOHEADER *pvi = (VIDEOINFOHEADER *)(*ppmt)->pbFormat;
     if (pvi) {
-        pvi->bmiHeader.biWidth = YC76_RESOLUTIONS[resIndex].width;
-        pvi->bmiHeader.biHeight = YC76_RESOLUTIONS[resIndex].height;
-        pvi->AvgTimePerFrame = YC76_TICKS_PER_SEC / YC76_RESOLUTIONS[resIndex].fps;
+        yc76_resolution_t res = YC76_RESOLUTIONS[resIndex];
+        DWORD imgSize = (fmtIndex == YC76_FORMAT_YV12)
+            ? (DWORD)(res.width * res.height * 3 / 2)
+            : (DWORD)(res.width * res.height * 2);
+        pvi->bmiHeader.biWidth = res.width;
+        pvi->bmiHeader.biHeight = res.height;
+        pvi->bmiHeader.biPlanes = 1;
+        pvi->bmiHeader.biBitCount = (fmtIndex == YC76_FORMAT_YV12) ? 12 : 16;
+        pvi->bmiHeader.biCompression = (fmtIndex == YC76_FORMAT_YV12)
+            ? MAKEFOURCC('I', '4', '2', '0')
+            : MAKEFOURCC('Y', 'U', 'Y', '2');
+        pvi->bmiHeader.biSizeImage = imgSize;
+        pvi->AvgTimePerFrame = YC76_TICKS_PER_SEC / res.fps;
+        pvi->rcSource.left = 0;
+        pvi->rcSource.top = 0;
+        pvi->rcSource.right = res.width;
+        pvi->rcSource.bottom = res.height;
+        pvi->rcTarget = pvi->rcSource;
+        (*ppmt)->lSampleSize = imgSize;
     }
     (*ppmt)->subtype = (fmtIndex == YC76_FORMAT_YV12) ? MEDIASUBTYPE_YV12 : MEDIASUBTYPE_YUY2;
+
+    Yc76Log("streamconfig2026 GetStreamCaps iIndex=%d -> %dx%d fmt=%d",
+            iIndex,
+            pvi ? pvi->bmiHeader.biWidth : 0,
+            pvi ? pvi->bmiHeader.biHeight : 0, fmtIndex);
 
     if (pSCC) {
         VIDEO_STREAM_CONFIG_CAPS *pvscc = (VIDEO_STREAM_CONFIG_CAPS *)pSCC;
@@ -1071,13 +1109,37 @@ STDMETHODIMP Yc76Pin::GetStreamCaps1999(LONGLONG iIndex, AM_MEDIA_TYPE **ppmt, B
     *ppmt = CreateMediaType(&m_mt);
     if (!*ppmt) return E_OUTOFMEMORY;
 
+    /* Per-entry fields, same fix as the 2026 face above (stale
+       biBitCount/biCompression/biSizeImage/rcSource/lSampleSize from
+       the copied m_mt). */
     VIDEOINFOHEADER *pvi = (VIDEOINFOHEADER *)(*ppmt)->pbFormat;
     if (pvi) {
-        pvi->bmiHeader.biWidth = YC76_RESOLUTIONS[resIndex].width;
-        pvi->bmiHeader.biHeight = YC76_RESOLUTIONS[resIndex].height;
-        pvi->AvgTimePerFrame = YC76_TICKS_PER_SEC / YC76_RESOLUTIONS[resIndex].fps;
+        yc76_resolution_t res = YC76_RESOLUTIONS[resIndex];
+        DWORD imgSize = (fmtIndex == YC76_FORMAT_YV12)
+            ? (DWORD)(res.width * res.height * 3 / 2)
+            : (DWORD)(res.width * res.height * 2);
+        pvi->bmiHeader.biWidth = res.width;
+        pvi->bmiHeader.biHeight = res.height;
+        pvi->bmiHeader.biPlanes = 1;
+        pvi->bmiHeader.biBitCount = (fmtIndex == YC76_FORMAT_YV12) ? 12 : 16;
+        pvi->bmiHeader.biCompression = (fmtIndex == YC76_FORMAT_YV12)
+            ? MAKEFOURCC('I', '4', '2', '0')
+            : MAKEFOURCC('Y', 'U', 'Y', '2');
+        pvi->bmiHeader.biSizeImage = imgSize;
+        pvi->AvgTimePerFrame = YC76_TICKS_PER_SEC / res.fps;
+        pvi->rcSource.left = 0;
+        pvi->rcSource.top = 0;
+        pvi->rcSource.right = res.width;
+        pvi->rcSource.bottom = res.height;
+        pvi->rcTarget = pvi->rcSource;
+        (*ppmt)->lSampleSize = imgSize;
     }
     (*ppmt)->subtype = (fmtIndex == YC76_FORMAT_YV12) ? MEDIASUBTYPE_YV12 : MEDIASUBTYPE_YUY2;
+
+    Yc76Log("streamconfig1999 GetStreamCaps result iIndex=%d -> %dx%d fmt=%d",
+            (int)iIndex,
+            pvi ? pvi->bmiHeader.biWidth : 0,
+            pvi ? pvi->bmiHeader.biHeight : 0, fmtIndex);
 
     if (pSCC) {
         VIDEO_STREAM_CONFIG_CAPS *pvscc = (VIDEO_STREAM_CONFIG_CAPS *)pSCC;
@@ -1120,6 +1182,7 @@ STDMETHODIMP Yc76Pin::SetMode(IPin *pPin, long Mode)
     if (Mode < 0 || Mode >= (long)YC76_NUM_RESOLUTIONS) return E_INVALIDARG;
     UNREFERENCED_PARAMETER(pPin);
 
+    Yc76Log("videocontrol SetMode %d", (int)Mode);
     yc76_resolution_t res = YC76_RESOLUTIONS[(int)Mode];
     ApplyFormat(res.width, res.height, res.fps, m_formatIndex);
 
@@ -1131,6 +1194,7 @@ STDMETHODIMP Yc76Pin::GetMode(IPin *pPin, long *pMode)
     if (!pMode) return E_POINTER;
     UNREFERENCED_PARAMETER(pPin);
 
+    Yc76Log("videocontrol GetMode");
     for (int i = 0; i < (int)YC76_NUM_RESOLUTIONS; i++) {
         if (YC76_RESOLUTIONS[i].width == m_width && YC76_RESOLUTIONS[i].height == m_height) {
             *pMode = i;
@@ -1329,6 +1393,7 @@ HRESULT Yc76Pin::SelectFormat(int resIndex, int fmtIndex)
     if (resIndex < 0 || resIndex >= (int)YC76_NUM_RESOLUTIONS) return E_INVALIDARG;
     if (fmtIndex < 0 || fmtIndex >= YC76_NUM_FORMATS) return E_INVALIDARG;
 
+    Yc76Log("pin SelectFormat res=%d fmt=%d", resIndex, fmtIndex);
     yc76_resolution_t res = YC76_RESOLUTIONS[resIndex];
     CAutoLock lock(&m_csQueue);
     ApplyFormat(res.width, res.height, res.fps, fmtIndex);
@@ -1682,8 +1747,9 @@ HRESULT Yc76Pin::DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERTIES *p
     ppropInputRequest->cBuffers = 4;
 
     hr = pAlloc->SetProperties(ppropInputRequest, &actual);
-    ::fprintf(stderr, "[bc] Yc76 DecideBufferSize cb=%ld n=%ld\n",
-              (long)ppropInputRequest->cbBuffer, (long)ppropInputRequest->cBuffers);
+    Yc76Log("ipin DecideBufferSize cb=%ld n=%ld hr=0x%08X",
+            (long)ppropInputRequest->cbBuffer, (long)ppropInputRequest->cBuffers,
+            (unsigned)hr);
     return hr;
 }
 
@@ -1692,10 +1758,11 @@ HRESULT Yc76Pin::GetMediaType(int iPosition, CMediaType *pMediaType)
     if (iPosition != 0) return E_FAIL;
     if (!pMediaType) return E_POINTER;
     CAutoLock lock(&m_csQueue);
-    ::fprintf(stderr, "[bc] Yc76 GetMediaType pos=%d maj=%08lX sub=%08lX cbFmt=%lu sz=%lu\n",
-              iPosition, (unsigned long)m_mt.majortype.Data1,
-              (unsigned long)m_mt.subtype.Data1, (unsigned long)m_mt.cbFormat,
-              (unsigned long)m_mt.lSampleSize);
+    /* 2026-12-10: was stderr-only ([bc] lines never reach yc76.log). */
+    Yc76Log("ipin GetMediaType pos=%d maj=%08lX sub=%08lX cbFmt=%lu sz=%lu cur=%dx%d fmt=%d",
+            iPosition, (unsigned long)m_mt.majortype.Data1,
+            (unsigned long)m_mt.subtype.Data1, (unsigned long)m_mt.cbFormat,
+            (unsigned long)m_mt.lSampleSize, m_width, m_height, m_formatIndex);
     pMediaType->Set(m_mt);
     return S_OK;
 }
@@ -1707,6 +1774,8 @@ HRESULT Yc76Pin::GetMediaType(CMediaType *pMediaType)
        below. */
     if (!pMediaType) return E_POINTER;
     CAutoLock lock(&m_csQueue);
+    Yc76Log("ipin GetMediaType (1-arg) cur=%dx%d fmt=%d",
+            m_width, m_height, m_formatIndex);
     *pMediaType = m_mt;
     return S_OK;
 }
@@ -1721,21 +1790,38 @@ HRESULT Yc76Pin::CheckMediaType(const CMediaType *pmt)
 {
     if (!pmt) return E_POINTER;
     CAutoLock lock(&m_csQueue);
-    ::fprintf(stderr, "[bc] Yc76 CheckMediaType maj=%08lX sub=%08lX fmt=%08lX cbFmt=%lu sz=%lu\n",
-              (unsigned long)pmt->majortype.Data1, (unsigned long)pmt->subtype.Data1,
-              (unsigned long)pmt->formattype.Data1, (unsigned long)pmt->cbFormat,
-              (unsigned long)pmt->lSampleSize);
+    /* 2026-12-10: was stderr-only ([bc] lines never reach yc76.log).
+       Log proposal + verdict so the negotiation is traceable. */
+    int pw = 0, ph = 0;
+    if (pmt->pbFormat) {
+        const VIDEOINFOHEADER *pvi0 = (const VIDEOINFOHEADER *)pmt->pbFormat;
+        pw = pvi0->bmiHeader.biWidth;
+        ph = abs(pvi0->bmiHeader.biHeight);
+    }
+    Yc76Log("ipin CheckMediaType maj=%08lX sub=%08lX fmt=%08lX cbFmt=%lu sz=%lu propose=%dx%d current=%dx%d fmt=%d",
+            (unsigned long)pmt->majortype.Data1, (unsigned long)pmt->subtype.Data1,
+            (unsigned long)pmt->formattype.Data1, (unsigned long)pmt->cbFormat,
+            (unsigned long)pmt->lSampleSize, pw, ph,
+            m_width, m_height, m_formatIndex);
 
-    if (!Yc76_IsVideoMajor(pmt->majortype))
+    if (!Yc76_IsVideoMajor(pmt->majortype)) {
+        Yc76Log("ipin CheckMediaType -> reject (majortype)");
         return VFW_E_TYPE_NOT_ACCEPTED;
-    if (!Yc76_IsVideoInfo(pmt->formattype))
+    }
+    if (!Yc76_IsVideoInfo(pmt->formattype)) {
+        Yc76Log("ipin CheckMediaType -> reject (formattype)");
         return VFW_E_TYPE_NOT_ACCEPTED;
+    }
 
     int fmtIdx = Yc76_IsYv12(pmt->subtype) ? YC76_FORMAT_YV12 : YC76_FORMAT_YUY2;
-    if (fmtIdx == YC76_FORMAT_YUY2 && !Yc76_IsYuy2(pmt->subtype))
+    if (fmtIdx == YC76_FORMAT_YUY2 && !Yc76_IsYuy2(pmt->subtype)) {
+        Yc76Log("ipin CheckMediaType -> reject (subtype)");
         return VFW_E_TYPE_NOT_ACCEPTED;
-    if (fmtIdx == YC76_FORMAT_YV12 && !Yc76_IsYv12(pmt->subtype))
+    }
+    if (fmtIdx == YC76_FORMAT_YV12 && !Yc76_IsYv12(pmt->subtype)) {
+        Yc76Log("ipin CheckMediaType -> reject (subtype)");
         return VFW_E_TYPE_NOT_ACCEPTED;
+    }
 
     /* A bare type (no format block) carries no dimension information:
        accept it and keep the current mode. The cross-era negotiation
@@ -1745,19 +1831,24 @@ HRESULT Yc76Pin::CheckMediaType(const CMediaType *pmt)
         const VIDEOINFOHEADER *pvi = (const VIDEOINFOHEADER *)pmt->pbFormat;
         int w = pvi->bmiHeader.biWidth;
         int h = abs(pvi->bmiHeader.biHeight);
-        if (w != m_width || h != m_height || fmtIdx != m_formatIndex)
+        if (w != m_width || h != m_height || fmtIdx != m_formatIndex) {
+            Yc76Log("ipin CheckMediaType -> reject (mode mismatch %dx%d fmt=%d vs current %dx%d fmt=%d)",
+                    w, h, fmtIdx, m_width, m_height, m_formatIndex);
             return VFW_E_TYPE_NOT_ACCEPTED;
+        }
     }
+    Yc76Log("ipin CheckMediaType -> accept");
     return NOERROR;
 }
 
 HRESULT Yc76Pin::SetMediaType(const CMediaType *pmt)
 {
     if (!pmt) return E_INVALIDARG;
-    ::fprintf(stderr, "[bc] Yc76 SetMediaType maj=%08lX sub=%08lX fmt=%08lX cbFmt=%lu sz=%lu\n",
-              (unsigned long)pmt->majortype.Data1, (unsigned long)pmt->subtype.Data1,
-              (unsigned long)pmt->formattype.Data1, (unsigned long)pmt->cbFormat,
-              (unsigned long)pmt->lSampleSize);
+    /* 2026-12-10: was stderr-only ([bc] lines never reach yc76.log). */
+    Yc76Log("ipin SetMediaType maj=%08lX sub=%08lX fmt=%08lX cbFmt=%lu sz=%lu",
+            (unsigned long)pmt->majortype.Data1, (unsigned long)pmt->subtype.Data1,
+            (unsigned long)pmt->formattype.Data1, (unsigned long)pmt->cbFormat,
+            (unsigned long)pmt->lSampleSize);
 
     /* A bare type (no format block) carries no dimension information:
        keep the current mode (the cross-era negotiation ladder in
@@ -1781,6 +1872,8 @@ HRESULT Yc76Pin::SetMediaType(const CMediaType *pmt)
 
     if (width <= 0 || height <= 0) return E_INVALIDARG;
 
+    Yc76Log("ipin SetMediaType -> ApplyFormat %dx%d fps=%d fmt=%d",
+            width, height, fps, formatIndex);
     ApplyFormat(width, height, fps, formatIndex);
 
     return S_OK;
