@@ -89,6 +89,14 @@ DEFINE_GUID(IID_IAMVideoControl_1999,
 DEFINE_GUID(IID_IAMVideoControl_1996,
     0x36b73880, 0xc2c8, 0x11cf, 0x8b, 0x46, 0x00, 0x80, 0x5f, 0x6c, 0xef, 0x60);
 /* {C6E13370-30AC-11D0-A18C-00A0C9118956} - IAMCameraControl (classic)
+ * SUPERSEDED 2026-12-10: the filter no longer answers this face. It mapped
+ * brightness/contrast/... onto the classic CameraControl property numbers
+ * (Pan/Tilt/Zoom/...) - non-standard, and no player ever surfaced it. The
+ * standard camera-adjustment interface is now IAMVideoProcAmp
+ * (C6E13360-30AC-11D0-A18C-00A0C9118956), matched with inline literals in
+ * Yc76Filter.cpp (same /GL rationale as below). Definition kept as the
+ * canonical documented value.
+ *
  * The classic camera-adjustment interface (brightness/contrast/saturation/
  * sharpness/white balance). The GUID is stable across all SDK eras (the
  * 26100 SDK still declares exactly this one in um\strmif.h), so - unlike

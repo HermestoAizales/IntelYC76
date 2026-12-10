@@ -1325,6 +1325,58 @@ public:
         long *Flags) = 0;
 };
 
+/* Standard video-processor adjustments (brightness / contrast / hue /
+   saturation / sharpness / gamma / colour enable / white balance /
+   backlight / gain). 3 methods; identical vtable layout to the
+   IAMCameraControl declaration above. Enum values and flags are the
+   SDK's (strmif.h tagVideoProcAmpProperty / tagVideoProcAmpFlags);
+   the reduced 1995-era SDK header used by this build does not ship
+   them, so they are declared here. The IID resolves from strmiids.lib
+   at link time (same convention as IAMCameraControl above). */
+
+typedef enum tagVideoProcAmpProperty {
+    VideoProcAmp_Brightness            = 0,
+    VideoProcAmp_Contrast              = 1,
+    VideoProcAmp_Hue                   = 2,
+    VideoProcAmp_Saturation            = 3,
+    VideoProcAmp_Sharpness             = 4,
+    VideoProcAmp_Gamma                 = 5,
+    VideoProcAmp_ColorEnable           = 6,
+    VideoProcAmp_WhiteBalance          = 7,
+    VideoProcAmp_BacklightCompensation = 8,
+    VideoProcAmp_Gain                  = 9
+} VideoProcAmpProperty;
+
+typedef enum tagVideoProcAmpFlags {
+    VideoProcAmp_Flags_Auto    = 0x1,
+    VideoProcAmp_Flags_Manual  = 0x2
+} VideoProcAmpFlags;
+
+EXTERN_C const IID IID_IAMVideoProcAmp;
+
+MIDL_INTERFACE("C6E13360-30AC-11d0-A18C-00A0C9118956")
+IAMVideoProcAmp : public IUnknown
+{
+public:
+    virtual HRESULT STDMETHODCALLTYPE GetRange(
+        long Property,
+        long *pMin,
+        long *pMax,
+        long *pSteppingDelta,
+        long *pDefault,
+        long *pCapsFlags) = 0;
+
+    virtual HRESULT STDMETHODCALLTYPE Set(
+        long Property,
+        long lValue,
+        long Flags) = 0;
+
+    virtual HRESULT STDMETHODCALLTYPE Get(
+        long Property,
+        long *lValue,
+        long *Flags) = 0;
+};
+
 #else /* C usage */
 #error "ds99.h: C usage is not supported (C++ only)"
 #endif /* __cplusplus && !CINTERFACE */

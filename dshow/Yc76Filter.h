@@ -169,24 +169,14 @@ static const yc76_resolution_t YC76_RESOLUTIONS[] = {
 /* 100ns ticks per second */
 #define YC76_TICKS_PER_SEC   10000000L
 
-/* Classic camera-control properties (IAMCameraControl, C6E13370-30AC-...).
-   The 26100 SDK no longer ships the 1999 GetCameraControl enum; the
-   values are stable since 1999 and must match what the players send. */
-enum {
-    YC76_CC_BRIGHTNESS    = 0,
-    YC76_CC_CONTRAST      = 1,
-    YC76_CC_SATURATION    = 2,
-    YC76_CC_SHARPNESS     = 3,
-    YC76_CC_GAMMA         = 4,
-    YC76_CC_WHITE_BALANCE = 5,
-    YC76_CC_BACKLIGHT     = 6,
-    YC76_CC_GAIN          = 7
-};
-
-/* Classic camera-control flags: 0 = manual (the only mode this camera
-   has - the Konica registers are plain values, no auto mode). */
-#define YC76_CC_FLAGS_MANUAL  0x0000
-#define YC76_CC_FLAGS_AUTO    0x0001
+/* Camera adjustments use the standard IAMVideoProcAmp face
+   (C6E13360-30AC-11D0-A18C-00A0C9118956) with the SDK's VideoProcAmp_*
+   property numbers (strmif.h: Brightness/Contrast/Saturation/Sharpness/
+   WhiteBalance). The earlier IAMCameraControl face (C6E13370) mapped
+   brightness/contrast/... onto the classic CameraControl numbers
+   (Pan/Tilt/Zoom/...) - non-standard, and no player ever surfaced it;
+   replaced 2026-12-10. The Konica registers are plain values (no auto
+   mode), so the face advertises VideoProcAmp_Flags_Manual only. */
 
 /* ========================================================================
  * Yc76Pin - Output pin
@@ -196,7 +186,7 @@ class Yc76Pin : public CSourceStream
                  , public IAMStreamConfig
                  , public IAMStreamConfig1999
                  , public IAMVideoControl
-                 , public IAMCameraControl
+                 , public IAMVideoProcAmp
 {
 public:
     Yc76Pin(HRESULT *phr, CSource *pFilter);
@@ -241,7 +231,7 @@ public:
     HRESULT WINAPI GetMaxAvailableFrameRate(IPin *pPin, long iIndex, SIZE Dimensions, LONGLONG *pMaxRate) override;
     HRESULT WINAPI GetFrameRateList(IPin *pPin, long iIndex, SIZE Dimensions, long *pListSize, LONGLONG **pFrameRates) override;
 
-    /* IAMCameraControl (C6E13370): classic camera adjustments
+    /* IAMVideoProcAmp (C6E13360): standard camera adjustments
        (brightness / contrast / saturation / sharpness / white balance)
        backed by the Konica register map. */
     HRESULT WINAPI GetRange(long Property, long *pMin, long *pMax,
@@ -321,7 +311,7 @@ class Yc76SourceFilter : public CSource
                          , public IAMFilterMiscFlags
                          , public IKsPropertySet
                          , public IAMVideoDevice
-                         , public IAMCameraControl
+                         , public IAMVideoProcAmp
 {
 public:
     static CUnknown * WINAPI CreateInstance(LPUNKNOWN pUnk, HRESULT *phr);
@@ -349,7 +339,7 @@ public:
     HRESULT WINAPI Get(REFGUID guidPropSet, DWORD dwPropID, LPVOID pInstanceData, DWORD cbInstanceData, LPVOID pPropData, DWORD cbPropData, DWORD *pcbReturned) override;
     HRESULT WINAPI QuerySupported(REFGUID guidPropSet, DWORD dwPropID, DWORD *pTypeSupport) override;
 
-    /* IAMCameraControl: delegates to the pin (which owns the USB
+    /* IAMVideoProcAmp: delegates to the pin (which owns the USB
        device). Some players QI the controls on the filter. */
     HRESULT WINAPI GetRange(long Property, long *pMin, long *pMax,
                             long *pSteppingDelta, long *pDefault,

@@ -127,7 +127,7 @@ EP0 Control (Register R/W):
   Write: bmRequestType=0x40 bRequest=0x02 wValue=val wIndex=reg
 
 EP 0x81 Isochronous IN: 1 byte/packet (status: frame sync, button, drop)
-EP 0x82 Isochronous IN: 384 bytes/packet (KONICA420: 256 Y + 64 U + 64 V per 16x16 block)
+EP 0x82 Isochronous IN: 384 bytes/packet (KONICA420: next 256 Y + next 64 U + next 64 V - linear chunks, NOT 16x16 macroblocks)
 ```
 
 ### Register Map (VERIFIED via USB sniffer)
@@ -143,10 +143,11 @@ EP 0x82 Isochronous IN: 384 bytes/packet (KONICA420: 256 Y + 64 U + 64 V per 16x
 0x10 Boot Status   : 0x03 = READY
 ```
 
-### Video Format (VERIFIED 2026-11-23, see docs/format.md)
-- KONICA420: NOT planar! Block-interleaved: each 384-byte packet =
-  one 16x16 macroblock = 256 Y + 64 U + 64 V (matches libv4l's
-  v4lconvert_konica_yuv420_to_yuv420)
+### Video Format (VERIFIED 2026-11-23, corrected 2026-12-10, see docs/format.md)
+- KONICA420: NOT planar! Block-interleaved: each 384-byte packet carries
+  the NEXT linear run of each plane: next 256 Y + next 64 U + next 64 V
+  (matches libv4l's v4lconvert_konica_yuv420_to_yuv420 and the original
+  konicawc driver). NO 16x16 macroblock geometry - chunks are linear.
 - Decode: de-interleave per block into Y/U/V planes
   (src/yc76_video.c: yc76_yuv420p_to_planes / yc76_yuv420p_to_yv12)
 - NO per-frame header in USB data

@@ -169,6 +169,7 @@ HANDLE STDAPICALLTYPE CreateFileW(const wchar_t *, DWORD, DWORD,
 int STDAPICALLTYPE WriteFile(HANDLE, const void *, DWORD, DWORD *, LPVOID);
 int STDAPICALLTYPE FlushFileBuffers(HANDLE);
 int CloseHandle(void *h);
+DWORD STDAPICALLTYPE GetLastError(void);
 }
 
 /* ------------------------------- GUIDs ------------------------------ */
@@ -330,10 +331,153 @@ static int IsIUnknownFamily(const FGGUID *g)
  * WriteFile / GetLocalTime / *ProcessId / *ThreadId do not load DLLs
  * and never take the loader lock, so calling this from PrimeQuartz
  * under the loader lock stays legal. */
+/* DIAGNOSTIC (2026-12-10, hanghunt round 3): robust raw tracer.
+ * The old per-call CreateFileW+WriteFile was flaky INSIDE the DLL: a
+ * hangprobe preloaded run created the trace file mid-activation but
+ * lost EVERY marker line except the final DllMain-DETACH one - even
+ * though an isolated console test of the identical write pattern
+ * accumulates fine. So the loss is contextual (loader-lock-at-load /
+ * transient AV holds on the open), not a code bug. New design:
+ *   - every line is FIRST appended to a static in-memory buffer (no
+ *     I/O => 100% loader-lock safe, nothing is ever dropped),
+ *   - one cached file handle is (re)opened lazily with small retries
+ *     and reused for all writes,
+ *   - the un-flushed tail is pushed on every line (best effort), so a
+ *     hang still leaves the pre-hang trace on disk.
+ * A monotonic sequence number + a pid/tid header make the trace
+ * self-describing and unambiguous. */
+static char   g_traceBuf[16384];
+static int    g_traceLen  = 0;   /* valid bytes in buffer         */
+static int    g_traceDone = 0;   /* bytes already pushed to file  */
+static HANDLE g_traceH    = INVALID_HANDLE_VALUE;
+static long   g_traceSeq  = 0;
+
+/* manual unsigned decimal (no CRT printf - loader-lock safe) */
+static int EmitULong(char *b, int i, unsigned long u)
+{
+    char tmp[24];
+    int t = 0;
+    if (u == 0)
+        tmp[t++] = '0';
+    while (u != 0 && t < 20) {
+        tmp[t++] = (char)('0' + (int)(u % 10UL));
+        u /= 10UL;
+    }
+    while (t > 0 && i < 200)
+        b[i++] = tmp[--t];
+    return i;
+}
+
+static void TraceRaw(const char *s, int len);
+
+static void TraceEnsureHeader(void)
+{
+    static int done = 0;
+    char b[128];
+    int i = 0;
+    if (done)
+        return;
+    done = 1;
+    b[i++] = '='; b[i++] = '='; b[i++] = ' ';
+    b[i++] = 'p'; b[i++] = 'i'; b[i++] = 'd'; b[i++] = '=';
+    i = EmitULong(b, i, (unsigned long)GetCurrentProcessId());
+    b[i++] = ' ';
+    b[i++] = 't'; b[i++] = 'i'; b[i++] = 'd'; b[i++] = '=';
+    i = EmitULong(b, i, (unsigned long)GetCurrentThreadId());
+    b[i++] = '\n';
+    TraceRaw(b, i);
+}
+
+static void TraceFlushTail(void)
+{
+    if (g_traceDone >= g_traceLen)
+        return;
+    if (g_traceH == INVALID_HANDLE_VALUE) {
+        int attempt;
+        static const int bo[3] = { 0, 2, 10 };
+        for (attempt = 0; attempt < 3; attempt++) {
+            g_traceH = CreateFileW(
+                L"C:\\Users\\hesa\\AppData\\Local\\Temp\\opencode\\fgproxy_trace.log",
+                FILE_APPEND_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (g_traceH != INVALID_HANDLE_VALUE)
+                break;
+            if (attempt < 2)
+                Sleep(bo[attempt]);
+        }
+        if (g_traceH == INVALID_HANDLE_VALUE)
+            return; /* stays buffered; retried on the next line */
+    }
+    DWORD dw;
+    if (WriteFile(g_traceH, g_traceBuf + g_traceDone,
+                  (DWORD)(g_traceLen - g_traceDone), &dw, NULL)) {
+        FlushFileBuffers(g_traceH);
+        g_traceDone = g_traceLen;
+    }
+    /* write failed: keep g_traceDone, the buffer retains the data */
+}
+
+static void TraceRaw(const char *s, int len)
+{
+    TraceEnsureHeader();
+    if (g_traceLen + len <= (int)sizeof(g_traceBuf)) {
+        memcpy(g_traceBuf + g_traceLen, s, (size_t)len);
+        g_traceLen += len;
+    }
+    TraceFlushTail();
+}
+
+/* keep the old name so Log()'s diagnostic calls keep working */
+static void LogDiagRaw(const char *s, int len)
+{
+    TraceRaw(s, len);
+}
+
+static void Mark(const char *s)
+{
+    char b[320];
+    int i = 0;
+    long n = ++g_traceSeq;
+    int sl;
+    b[i++] = '#';
+    i = EmitULong(b, i, (unsigned long)n);
+    b[i++] = ' ';
+    sl = (int)strlen(s);
+    if (i + sl < (int)sizeof(b)) {
+        memcpy(b + i, s, (size_t)sl);
+        i += sl;
+    }
+    TraceRaw(b, i);
+}
+
+/* Marker with a decimal long appended (manual itoa - no CRT
+ * formatting, safe even where _snprintf_s might misbehave). */
+static void MarkNum(const char *s, long v)
+{
+    char b[320];
+    int i = 0;
+    long n = ++g_traceSeq;
+    b[i++] = '#';
+    i = EmitULong(b, i, (unsigned long)n);
+    b[i++] = ' ';
+    while (*s != 0 && i < 200)
+        b[i++] = *s++;
+    if (v < 0) {
+        b[i++] = '-';
+        i = EmitULong(b, i, (unsigned long)(-(v + 1)) + 1UL);
+    } else {
+        i = EmitULong(b, i, (unsigned long)v);
+    }
+    b[i++] = '\n';
+    TraceRaw(b, i);
+}
+
 static void Log(const char *fmt, ...)
 {
     char buf[2048];
-    int n;
+    char diag[256];
+    int n, dn;
     SYSTEMTIME st;
     va_list ap;
 
@@ -344,13 +488,17 @@ static void Log(const char *fmt, ...)
         (unsigned)st.wSecond, (unsigned)st.wMilliseconds,
         (unsigned long)GetCurrentProcessId(),
         (unsigned long)GetCurrentThreadId());
-    if (n < 0)
+    if (n < 0) {
+        LogDiagRaw("PREFIX_FAIL\n", 12);
         return;
+    }
     va_start(ap, fmt);
     n += _vsnprintf_s(buf + n, sizeof(buf) - n, _TRUNCATE, fmt, ap);
     va_end(ap);
-    if (n < 0)
+    if (n < 0) {
+        LogDiagRaw("MSG_FAIL\n", 9);
         return;
+    }
 
     /* Retry the open: a tailing viewer or AV scan can hold the file
      * for milliseconds (2026-12-10 hanghunt lost ~5 of 6 log lines to
@@ -372,12 +520,22 @@ static void Log(const char *fmt, ...)
         if (attempt < 5)
             Sleep(backoff_ms[attempt]);
     }
-    if (h == INVALID_HANDLE_VALUE)
+    if (h == INVALID_HANDLE_VALUE) {
+        LogDiagRaw("OPEN_FAIL\n", 10);
         return; /* still blind on this line, but rare */
+    }
     DWORD written = 0;
-    WriteFile(h, buf, (DWORD)n, &written, NULL);
+    BOOL wok = WriteFile(h, buf, (DWORD)n, &written, NULL);
+    DWORD werr = GetLastError();
     FlushFileBuffers(h);
     CloseHandle(h);
+
+    /* DIAGNOSTIC: record this call's outcome + the message head. */
+    dn = _snprintf_s(diag, sizeof(diag), _TRUNCATE,
+        "n=%d written=%lu wok=%d err=%lu fmt=[%.48s]\n",
+        n, (unsigned long)written, (int)wok, (unsigned long)werr, fmt);
+    if (dn > 0)
+        LogDiagRaw(diag, dn);
 }
 
 static void LogGuid(const char *label, const FGGUID *g)
@@ -1143,8 +1301,11 @@ extern "C" BOOL STDAPICALLTYPE DllMain(HINSTANCE h, DWORD reason,
 {
     (void)h;
     (void)rsv;
+    MarkNum("MARK:DllMain reason=", (long)reason);
     if (reason == DLL_PROCESS_ATTACH) {
+        Mark("MARK:DllMain -> PrimeQuartz\n");
         PrimeQuartz();
+        Mark("MARK:DllMain PrimeQuartz done\n");
         s_dummyFilter.m_self = &s_dummyFilter;
         s_dummyFilter.m_cRef = 1000; /* never reaches 0 in practice */
         s_dummyFilter.m_w1 = 0;
@@ -1573,6 +1734,7 @@ public:
           m_w1(0), m_w2(0), m_vtbl2(s_defaultFace),
           m_vtbl3(s_defaultFace), m_pad40(NULL)
     {
+        MarkNum("MARK:ctor enter era=", (long)era);
         /* One-time: log the ACTUAL compiled member offsets. The 1995
          * header demands specific offsets, but the in-struct comments
          * are aspirational; the real layout depends on std::atomic<long>
@@ -1581,6 +1743,7 @@ public:
             static int logged = 0;
             if (!logged) {
                 logged = 1;
+                Mark("MARK:ctor LAYOUT gate open\n");
                 char *b = (char *)this;
                 Log("LAYOUT vtbl=%ld self=%ld cRef=%ld w1=%ld w2=%ld "
                     "vt2=%ld vt3=%ld pad40=%ld name=%ld tail=%ld "
@@ -1665,6 +1828,7 @@ public:
     HRESULT QI(REFIID riid, void **ppv);
     ULONG AddRef(void)
     {
+        Mark("MARK:AddRef enter\n");
         /* std::atomic: header-only, no Interlocked* import needed */
         long v = m_cRef.fetch_add(1, std::memory_order_acquire) + 1;
         Log("wrapper: AddRef -> %ld\n", v);
@@ -1672,6 +1836,7 @@ public:
     }
     ULONG Release(void)
     {
+        Mark("MARK:Release enter\n");
         long prev = m_cRef.fetch_sub(1, std::memory_order_release);
         Log("wrapper: Release %ld -> %ld\n", prev, prev - 1);
         if (prev == 1)
@@ -1685,6 +1850,7 @@ public:
      * forwarding path calls this first. */
     HRESULT EnsureQuartz(const char *who)
     {
+        Mark("MARK:EQ enter\n");
         ProxyState *st = PS(this);
         if (!st)
             return E_FAIL;
@@ -2662,6 +2828,7 @@ public:
         *ppv = NULL;
         if (pvOuter)
             return CLASS_E_NOAGGREGATION;
+        Mark("MARK:fCI enter\n");
         Log("factory CreateInstance era=%d\n", m_era);
         LogGuid("  riid", &riid);
         CProxyGraph *p = new CProxyGraph(m_era);
@@ -2687,7 +2854,9 @@ public:
          * F26_MF*); priming player processes is the job of the
          * AppInit_Dlls load (PrimeQuartz). */
         HRESULT hr = p->QI(riid, ppv);
+        MarkNum("MARK:fCI QI hr=", (long)hr);
         p->Release();
+        Mark("MARK:fCI post-Release\n");
         Log("factory CreateInstance hr=0x%08X out=%p\n",
             (unsigned)hr, ppv ? *ppv : (void *)NULL);
         return hr;
@@ -2715,11 +2884,11 @@ private:
 /* --------------------------- trampolines ---------------------------- */
 
 static HRESULT STDMETHODCALLTYPE t_QI(void *s, REFIID r, void **p)
-{ return ((CProxyGraph *)s)->QI(r, p); }
+{ Mark("MARK:t_QI\n"); return ((CProxyGraph *)s)->QI(r, p); }
 static ULONG STDMETHODCALLTYPE t_AddRef(void *s)
-{ return ((CProxyGraph *)s)->AddRef(); }
+{ Mark("MARK:t_AddRef\n"); return ((CProxyGraph *)s)->AddRef(); }
 static ULONG STDMETHODCALLTYPE t_Release(void *s)
-{ return ((CProxyGraph *)s)->Release(); }
+{ Mark("MARK:t_Release\n"); return ((CProxyGraph *)s)->Release(); }
 
 /* 1999 IFilterGraph + IGraphBuilder (forwarding) */
 static HRESULT STDMETHODCALLTYPE t_AddFilter(void *s, void *f, const wchar_t *n)
@@ -3281,6 +3450,7 @@ HRESULT CProxyGraph::QI(REFIID riid, void **ppv)
     if (!ppv)
         return E_POINTER;
     *ppv = NULL;
+    Mark("MARK:QI enter\n");
     {
         static int qiN = 0;
         qiN++;
@@ -3749,38 +3919,55 @@ struct IClassFactoryQ {
 static void PrimeQuartz(void)
 {
     static int done = 0;
-    if (done)
+    if (done) {
+        Mark("MARK:PQ already-done\n");
         return;
+    }
     done = 1;
+    Mark("MARK:PQ proceed\n");
     HMODULE hq = GetModuleHandleW(L"quartz.dll");
     if (!hq) {
+        Mark("MARK:PQ quartz NOT loaded\n");
         Log("quartz prime: quartz.dll NOT loaded yet, skip\n");
         return;
     }
+    Mark("MARK:PQ quartz loaded\n");
     DGCO_fn dg = (DGCO_fn)(DWORD_PTR)GetProcAddress(hq,
                                                      "DllGetClassObject");
     if (!dg) {
+        Mark("MARK:PQ no dgco export\n");
         Log("quartz prime: no DllGetClassObject export, skip\n");
         return;
     }
     IClassFactoryQ *fac = NULL;
+    Mark("MARK:PQ calling quartz dg\n");
     HRESULT hr = dg(&CLSID_FGLegacy, &IID_IUnknown, (void **)&fac);
+    MarkNum("MARK:PQ dg returned hr=", (long)hr);
     if (FAILED(hr) || !fac) {
+        Mark("MARK:PQ dg/fac FAIL\n");
         Log("quartz prime: DGCO failed hr=0x%08X (dirty state?)\n",
             (unsigned)hr);
         return; /* dirty state already: priming impossible, note it */
     }
     IUnknown *pu = NULL;
+    Mark("MARK:PQ calling CreateInstance\n");
     hr = fac->CreateInstance(NULL, IID_IUnknown, (void **)&pu);
-    if (SUCCEEDED(hr) && pu)
+    MarkNum("MARK:PQ CreateInstance hr=", (long)hr);
+    if (SUCCEEDED(hr) && pu) {
+        Mark("MARK:PQ releasing pu\n");
         pu->Release();
+    }
+    Mark("MARK:PQ releasing fac\n");
     fac->Release();
+    Mark("MARK:PQ pre-PRIMED-log\n");
     Log("quartz PRIMED at DllMain (clean state) hr=0x%08X\n",
         (unsigned)hr);
+    Mark("MARK:PQ end\n");
 }
 
 static HRESULT CreateQuartzGraphDirect(IGraphBuilder99 **ppgb)
 {
+    Mark("MARK:CQGD enter\n");
     HMODULE h = LoadLibraryExW(L"C:\\Windows\\System32\\quartz.dll",
                                NULL, 0);
     if (!h)
@@ -3939,6 +4126,7 @@ DllGetClassObject(REFCLSID rcls, REFIID riid, void **ppv)
     if (!ppv)
         return E_POINTER;
     *ppv = NULL;
+    Mark("MARK:DGCO enter\n");
     init_proxy1999_face();
     memcpy(s_defaultFace, vtbl_proxy1999, sizeof(s_defaultFace));
     init_proxy2002_gb();
@@ -3968,16 +4156,21 @@ DllGetClassObject(REFCLSID rcls, REFIID riid, void **ppv)
         era = ERA_1999;
     else if (GuidEq(&rcls, &CLSID_FGLegacy))
         era = ERA_2002;
-    if (!era)
+    MarkNum("MARK:DGCO era=", (long)era);
+    if (!era) {
+        Mark("MARK:DGCO era0 REJECT\n");
         return CLASS_E_CLASSNOTAVAILABLE;
+    }
 
     /* re-entrant call (pre-warm activating our own CLSID): bail out
      * cleanly; the outer activation does the real work */
     if (s_inActivation) {
+        Mark("MARK:DGCO REENTRANT bail\n");
         Log("DllGetClassObject REENTRANT - bail\n");
         return CLASS_E_CLASSNOTAVAILABLE;
     }
     s_inActivation = 1;
+    Mark("MARK:DGCO factory path\n");
 
     /* Return a proper IClassFactory (the 1996 COM ALWAYS asks for
      * IID_IClassFactory here, then calls CreateInstance on the

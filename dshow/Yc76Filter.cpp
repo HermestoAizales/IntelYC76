@@ -122,8 +122,8 @@ static void Yc76LogGuidPtr(const char *tag, const void *p)
 
 /* Compare a REFIID against literal GUID fields.
  *
- * The QI code must NOT use `riid == IID_IAMCameraControl_YC76` for the
- * camera-control entry: with the 26100 toolchain the /GL (LTCG) linker
+ * The QI code must NOT use a named GUID COMDAT (`riid == IID_...`) for
+ * the proc-amp entry: with the 26100 toolchain the /GL (LTCG) linker
  * re-assigns this COMDAT's .rdata slot to a function-pointer table, so
  * the compiled comparison loads two vtable pointers instead of the GUID
  * (observed 2026-11-25: QI with C6E13370 returned E_NOINTERFACE while
@@ -1143,34 +1143,46 @@ STDMETHODIMP Yc76Pin::GetFrameRateList(IPin *pPin, long iIndex, SIZE Dimensions,
 }
 
 /* --------------------------------------------------------------------------
- * IAMCameraControl (C6E13370) - classic camera adjustments
+ * IAMVideoProcAmp (C6E13360) - standard camera adjustments
  *
  * Backed by the Konica register map: 0x01 white balance (0..33),
  * 0x02 brightness / 0x03 sharpness / 0x04 contrast / 0x05 saturation
- * (all 0..9). The camera has no auto mode for these, so capsFlags is
- * 0 (manual). Register access is a libusb control transfer - safe from
- * any thread, including during isochronous streaming.
+ * (all 0..9). Ranges/defaults are reported to the caller in the
+ * camera's NATIVE units (the V4L2/gspca convention) - players build
+ * their UI from GetRange, so no 0..65535 rescaling is needed and no
+ * precision is lost. The camera has no auto mode for these, so
+ * capsFlags is VideoProcAmp_Flags_Manual. Register access is a libusb
+ * control transfer - safe from any thread, including during isochronous
+ * streaming.
+ *
+ * Set() follows the proven gspca_konica sequence (sd_s_ctrl):
+ * stream off -> register write -> stream on. The chip applies the
+ * adjustment on the stream restart.
+ *
+ * History: this face replaced a non-standard IAMCameraControl mapping
+ * (2026-12-10) that put brightness/... on the classic CameraControl
+ * property numbers (Pan/Tilt/Zoom/...); no player ever surfaced it.
  * -------------------------------------------------------------------------- */
 
 typedef struct {
-    long    property;
+    long    property;   /* VideoProcAmp_* (strmif.h) */
     uint8_t reg;
     long    min, max, def;
-} Yc76CcRange;
+} Yc76VpaRange;
 
-static const Yc76CcRange YC76_CC_RANGES[] = {
-    { YC76_CC_BRIGHTNESS,    YC76_REG_BRIGHTNESS, YC76_BRIGHT_MIN,   YC76_BRIGHT_MAX,   YC76_BRIGHT_DEFAULT   },
-    { YC76_CC_CONTRAST,      YC76_REG_CONTRAST,   YC76_CONTRAST_MIN, YC76_CONTRAST_MAX, YC76_CONTRAST_DEFAULT },
-    { YC76_CC_SATURATION,    YC76_REG_SATURATION, YC76_SAT_MIN,      YC76_SAT_MAX,      YC76_SAT_DEFAULT      },
-    { YC76_CC_SHARPNESS,     YC76_REG_SHARPNESS,  YC76_SHARP_MIN,    YC76_SHARP_MAX,    YC76_SHARP_DEFAULT    },
-    { YC76_CC_WHITE_BALANCE, YC76_REG_WHITEBAL,   YC76_WB_MIN,       YC76_WB_MAX,       YC76_WB_DEFAULT       },
+static const Yc76VpaRange YC76_VPA_RANGES[] = {
+    { VideoProcAmp_Brightness,   YC76_REG_BRIGHTNESS, YC76_BRIGHT_MIN,   YC76_BRIGHT_MAX,   YC76_BRIGHT_DEFAULT   },
+    { VideoProcAmp_Contrast,     YC76_REG_CONTRAST,   YC76_CONTRAST_MIN, YC76_CONTRAST_MAX, YC76_CONTRAST_DEFAULT },
+    { VideoProcAmp_Saturation,   YC76_REG_SATURATION, YC76_SAT_MIN,      YC76_SAT_MAX,      YC76_SAT_DEFAULT      },
+    { VideoProcAmp_Sharpness,    YC76_REG_SHARPNESS,  YC76_SHARP_MIN,    YC76_SHARP_MAX,    YC76_SHARP_DEFAULT    },
+    { VideoProcAmp_WhiteBalance, YC76_REG_WHITEBAL,   YC76_WB_MIN,       YC76_WB_MAX,       YC76_WB_DEFAULT       },
 };
 
-static const Yc76CcRange *Yc76CcLookup(long property)
+static const Yc76VpaRange *Yc76VpaLookup(long property)
 {
-    for (size_t i = 0; i < sizeof(YC76_CC_RANGES) / sizeof(YC76_CC_RANGES[0]); i++) {
-        if (YC76_CC_RANGES[i].property == property)
-            return &YC76_CC_RANGES[i];
+    for (size_t i = 0; i < sizeof(YC76_VPA_RANGES) / sizeof(YC76_VPA_RANGES[0]); i++) {
+        if (YC76_VPA_RANGES[i].property == property)
+            return &YC76_VPA_RANGES[i];
     }
     return NULL;
 }
@@ -1182,33 +1194,39 @@ STDMETHODIMP Yc76Pin::GetRange(long Property, long *pMin, long *pMax,
     if (!pMin || !pMax || !pSteppingDelta || !pDefault || !pCapsFlags)
         return E_POINTER;
 
-    const Yc76CcRange *r = Yc76CcLookup(Property);
-    if (!r) return E_FAIL;   /* gamma / backlight / gain: not supported */
+    const Yc76VpaRange *r = Yc76VpaLookup(Property);
+    if (!r) return E_FAIL;   /* hue / gamma / color-enable / backlight / gain: not supported */
 
     *pMin = r->min;
     *pMax = r->max;
     *pSteppingDelta = 1;
     *pDefault = r->def;
-    *pCapsFlags = YC76_CC_FLAGS_MANUAL;
-    Yc76Log("camctrl GetRange prop=%d -> [%d..%d] def=%d",
+    *pCapsFlags = VideoProcAmp_Flags_Manual;   /* manual-only camera */
+    Yc76Log("procamp GetRange prop=%d -> [%d..%d] def=%d",
             (int)Property, (int)r->min, (int)r->max, (int)r->def);
     return S_OK;
 }
 
 STDMETHODIMP Yc76Pin::Set(long Property, long lValue, long Flags)
 {
-    const Yc76CcRange *r = Yc76CcLookup(Property);
+    const Yc76VpaRange *r = Yc76VpaLookup(Property);
     if (!r) return E_FAIL;
     if (lValue < r->min || lValue > r->max) return E_INVALIDARG;
     UNREFERENCED_PARAMETER(Flags);   /* manual only; auto flag is accepted and treated as manual */
 
     if (!m_dev.handle) {
-        Yc76Log("camctrl Set prop=%d val=%d: device not open", (int)Property, (int)lValue);
+        Yc76Log("procamp Set prop=%d val=%d: device not open", (int)Property, (int)lValue);
         return E_FAIL;
     }
 
-    int ret = yc76_reg_write(&m_dev, (uint8_t)lValue, r->reg);
-    Yc76Log("camctrl Set prop=%d reg=0x%02x val=%d ret=%d",
+    /* gspca_konica sd_s_ctrl sequence: stream off -> write -> stream on.
+       The chip applies the adjustment register on the stream restart. */
+    int ret = yc76_set_stream(&m_dev, 0);
+    if (ret == YC76_OK)
+        ret = yc76_reg_write(&m_dev, (uint8_t)lValue, r->reg);
+    if (ret == YC76_OK)
+        ret = yc76_set_stream(&m_dev, 1);
+    Yc76Log("procamp Set prop=%d reg=0x%02x val=%d ret=%d",
             (int)Property, (int)r->reg, (int)lValue, ret);
     return (ret == YC76_OK) ? S_OK : E_FAIL;
 }
@@ -1217,20 +1235,20 @@ STDMETHODIMP Yc76Pin::Get(long Property, long *lValue, long *Flags)
 {
     if (!lValue || !Flags) return E_POINTER;
 
-    const Yc76CcRange *r = Yc76CcLookup(Property);
+    const Yc76VpaRange *r = Yc76VpaLookup(Property);
     if (!r) return E_FAIL;
 
-    *Flags = YC76_CC_FLAGS_MANUAL;
+    *Flags = VideoProcAmp_Flags_Manual;
 
     if (m_dev.handle) {
         uint8_t buf[2] = { 0, 0 };
         int ret = yc76_reg_read(&m_dev, r->reg, buf, sizeof(buf));
         if (ret == YC76_OK) {
             *lValue = buf[0];
-            Yc76Log("camctrl Get prop=%d -> %d", (int)Property, (int)*lValue);
+            Yc76Log("procamp Get prop=%d -> %d", (int)Property, (int)*lValue);
             return S_OK;
         }
-        Yc76Log("camctrl Get prop=%d: reg read failed (%d), returning default", (int)Property, ret);
+        Yc76Log("procamp Get prop=%d: reg read failed (%d), returning default", (int)Property, ret);
     }
     /* Device not open (or read failed): report the compiled-in default. */
     *lValue = r->def;
@@ -1689,7 +1707,7 @@ HRESULT Yc76Pin::SetMediaType(const CMediaType *pmt)
 
 STDMETHODIMP Yc76Pin::NonDelegatingQueryInterface(REFIID riid, __deref_out void **ppv)
 {
-    /* IAMCameraControl (C6E13370): classic camera adjustments
+    /* IAMVideoProcAmp (C6E13360): standard camera adjustments
        (brightness / contrast / saturation / sharpness / white balance).
        The GUID is identical across eras - no dual-generation split.
        Compared INLINE against immediate literals: no helper call,
@@ -1700,13 +1718,13 @@ STDMETHODIMP Yc76Pin::NonDelegatingQueryInterface(REFIID riid, __deref_out void 
        carries a corrupted string relocation: its lea targets 8 NUL
        bytes 0x108 before the real string). In this image, no call may
        run between the riid arriving and the comparison. */
-    if (riid.Data1 == 0xc6e13370 && riid.Data2 == 0x30ac && riid.Data3 == 0x11d0 &&
+    if (riid.Data1 == 0xc6e13360 && riid.Data2 == 0x30ac && riid.Data3 == 0x11d0 &&
         riid.Data4[0] == 0xa1 && riid.Data4[1] == 0x8c && riid.Data4[2] == 0x00 &&
         riid.Data4[3] == 0xa0 && riid.Data4[4] == 0xc9 && riid.Data4[5] == 0x11 &&
         riid.Data4[6] == 0x89 && riid.Data4[7] == 0x56)
     {
-        Yc76Log("pin QI: camera-control literal match");
-        return GetInterface((IAMCameraControl *)this, ppv);
+        Yc76Log("pin QI: procamp literal match");
+        return GetInterface((IAMVideoProcAmp *)this, ppv);
     }
     Yc76LogGuid("pin QI riid", riid);
     /* TEMP diagnostic: Data1 DWORD as the compiled comparison sees it */
@@ -1741,7 +1759,7 @@ STDMETHODIMP Yc76Pin::NonDelegatingQueryInterface(REFIID riid, __deref_out void 
        it; MPC-BE never probed for it). */
     if (riid == IID_IAMVideoControl)
         return GetInterface((IAMVideoControl *)this, ppv);
-    /* IAMCameraControl: handled FIRST in this function (see top);
+    /* IAMVideoProcAmp: handled FIRST in this function (see top);
        nothing to do here. */
     /* Strict: unknown riids get an honest E_NOINTERFACE. (The 2026-11-23
        "verification QI" leniency was removed: answering a foreign riid
@@ -2137,7 +2155,7 @@ STDMETHODIMP Yc76SourceFilter::GetVideoPinName(LPCSTR sDevice, LPSTR pName, int 
 }
 
 /* --------------------------------------------------------------------------
- * IAMCameraControl (filter face) - delegates to the pin, which owns the
+ * IAMVideoProcAmp (filter face) - delegates to the pin, which owns the
  * USB device. Some players QI the camera controls on the filter instead
  * of the pin.
  * -------------------------------------------------------------------------- */
@@ -2161,15 +2179,15 @@ STDMETHODIMP Yc76SourceFilter::Get(long Property, long *lValue, long *Flags)
 
 STDMETHODIMP Yc76SourceFilter::NonDelegatingQueryInterface(REFIID riid, __deref_out void **ppv)
 {
-    /* IAMCameraControl (C6E13370): handled FIRST, before any call, for
+    /* IAMVideoProcAmp (C6E13360): handled FIRST, before any call, for
        the same /GL-image reason as the pin QI (see there). */
-    if (riid.Data1 == 0xc6e13370 && riid.Data2 == 0x30ac && riid.Data3 == 0x11d0 &&
+    if (riid.Data1 == 0xc6e13360 && riid.Data2 == 0x30ac && riid.Data3 == 0x11d0 &&
         riid.Data4[0] == 0xa1 && riid.Data4[1] == 0x8c && riid.Data4[2] == 0x00 &&
         riid.Data4[3] == 0xa0 && riid.Data4[4] == 0xc9 && riid.Data4[5] == 0x11 &&
         riid.Data4[6] == 0x89 && riid.Data4[7] == 0x56)
     {
-        Yc76Log("filter QI: camera-control literal match");
-        return GetInterface((IAMCameraControl *)this, ppv);
+        Yc76Log("filter QI: procamp literal match");
+        return GetInterface((IAMVideoProcAmp *)this, ppv);
     }
     Yc76LogGuid("filter QI riid", riid);
     /* The 2026 System32 quartz graph manager AddFilters with a QI trio:
@@ -2189,7 +2207,7 @@ STDMETHODIMP Yc76SourceFilter::NonDelegatingQueryInterface(REFIID riid, __deref_
        (live QI trace 2026-11-25). */
     if (riid == IID_IAMVideoDevice)
         return GetInterface((IAMVideoDevice *)this, ppv);
-    /* IAMCameraControl: handled FIRST in this function (see top). */
+    /* IAMVideoProcAmp: handled FIRST in this function (see top). */
 
     /* Strict: unknown riids get an honest E_NOINTERFACE. */
     HRESULT hr = CSource::NonDelegatingQueryInterface(riid, ppv);

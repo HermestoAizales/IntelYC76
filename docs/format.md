@@ -4,17 +4,33 @@
 The Intel YC76 camera outputs video in the **KONICA420** format. Despite the
 "420" name this is **NOT planar YUV420** — it is a **block-interleaved**
 YUV 4:2:0 layout. The frame is the concatenation of 384-byte isochronous
-packets, and **each packet carries one 16×16 macroblock**:
+packets, and **each packet carries the NEXT linear run of each plane**:
 
 ```
-packet (384 bytes) = 256 × Y  +  64 × U  +  64 × V
-                     (16×16)      (8×8)     (8×8)
+packet k (384 bytes) = next 256 bytes of Y + next 64 bytes of U + next 64 bytes of V
+                       (linear raster run,   (linear run of 64     (linear run of 64
+                        NOT a 16×16 tile)     chroma samples)       chroma samples)
 ```
+
+**Correction 2026-12-10:** this document used to describe each packet as one
+16×16 macroblock. That is WRONG, disproven two ways:
+1. The authoritative decoders treat the chunks as plain linear runs. The
+   original konicawc driver (Simon Evans, 2002) appends each packet's 256 Y
+   bytes linearly to the Y plane (`frame->data + curline*256`,
+   `maxline = yplanesz/256`) and the 64/64 chroma chunks to the U/V planes;
+   libv4l's `v4lconvert_konica_yuv420_to_yuv420()` memcpy()s 256/64/64 per
+   block into the planes — no macroblock geometry anywhere.
+2. Hardware per-position statistics (160×136 raw capture): in EVERY 384 B
+   packet, bytes 0-255 behave as Y (≈15, dark scene) and bytes 256-383 as
+   chroma (≈127) — a pure 384 B period. Note 160×136: Y plane = 85 chunks
+   of 256 B = 1.6 rows of 160 px per chunk, so chunks cannot align with
+   rows or 16×16 tiles anyway.
 
 This matches the Linux reference implementations exactly:
 - gspca `konica.c` (USB framing, 384 B packets)
 - libv4l `v4lconvert_konica_yuv420_to_yuv420()` (de-interleaves
-  256 Y / 64 U / 64 V per block)
+  256 Y / 64 U / 64 V per block, linear)
+- konicawc (original driver) — linear append per plane
 
 ## Frame Structure (wire format)
 
@@ -27,7 +43,9 @@ This matches the Linux reference implementations exactly:
 └─────────────────────────────────────────────────────────┘
 ```
 
-Blocks are in raster order. De-interleaving a frame into planes:
+Blocks are in stream order; the per-plane chunks concatenate to the exact
+planar rasters (Y plane = all Y chunks in order, etc.). De-interleaving a
+frame into planes:
 
 ```c
 no_blocks = width * height / 256;
@@ -129,6 +147,12 @@ Each macro-pixel covers 2 horizontal pixels
 ```
 YV12 = Y plane + V plane + U plane (note: V before U, unlike YUV420P)
 ```
+
+The camera's chunk order inside a packet is U-then-V (first 64 bytes = Cb/U,
+second 64 = Cr/V — konicawc/libv4l). YV12 conversion therefore only reorders
+PLANES; it must NOT swap the two chroma chunks. (Fixed 2026-12-10 in
+`yc76_yuv420p_to_yv12`, which used to swap them.) libv4l's `yvu` parameter
+selects the DESTINATION plane order (YVU vs YUV), not the source chunk order.
 
 ## Verified on Hardware
 - 160×136 frame: 32,640 bytes = 85 blocks × 384 bytes ✓

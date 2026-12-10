@@ -17,10 +17,16 @@
 /**
  * Convert a KONICA420 frame to separate YUV planes.
  *
- * KONICA420 is NOT planar. Each 384-byte isochronous packet carries one
- * 16x16 macroblock, laid out as 256 Y + 64 U + 64 V (see libv4l's
- * v4lconvert_konica_yuv420_to_yuv420). The frame is the concatenation of
- * those packets, so it must be de-interleaved block by block.
+ * KONICA420 is NOT planar. The frame is a sequence of 384-byte blocks;
+ * each block carries the NEXT 256 bytes of the Y plane, the NEXT 64
+ * bytes of the U (Cb) plane and the NEXT 64 bytes of the V (Cr) plane
+ * - i.e. the planar YUV420P buffers chopped into linear chunks and
+ * interleaved per block (authoritative: libv4l's
+ * v4lconvert_konica_yuv420_to_yuv420, which memcpy()s 256/64/64 per
+ * block into the planes; the original konicawc driver does the same).
+ * There is NO macroblock geometry - the chunks are plain linear runs,
+ * so concatenating them per plane reconstructs the exact raster.
+ * Chunk order within a block is U-then-V (first 64 = Cb).
  *
  * Input:  frame_data (KONICA420 block-interleaved, NO header)
  * Output: y_dst, u_dst, v_dst (pre-allocated planes)
@@ -79,9 +85,16 @@ int yc76_yuv420p_to_planes(
 /**
  * Convert a KONICA420 frame to YV12 (for DirectShow/SDL).
  *
- * De-interleaves the block layout (256 Y + 64 U + 64 V per 16x16 block)
- * into planar YV12 = Y plane + V plane + U plane (V before U, unlike
- * YUV420P which is Y + U + V).
+ * De-interleaves the block layout (next 256 Y + next 64 U + next 64 V
+ * per 384-byte block, linear chunks - see yc76_yuv420p_to_planes) into
+ * planar YV12 = Y plane + V plane + U plane. YV12 puts V (Cr) FIRST,
+ * so the V slot gets the block's SECOND chunk (V/Cr) and the U slot
+ * the FIRST chunk (U/Cb).
+ *
+ * Bug fix 2026-12-10: this function used to swap the two chroma chunks
+ * (first chunk -> V slot), inverting red/blue whenever a graph
+ * committed YV12. The camera chunk order is U-then-V (libv4l /
+ * konicawc), so no data swap is correct - only the plane order.
  */
 int yc76_yuv420p_to_yv12(
     const uint8_t *frame_data, size_t frame_len,
@@ -111,20 +124,20 @@ int yc76_yuv420p_to_yv12(
     u_dst = dst + y_size + uv_size;
 
     for (i = 0; i < no_blocks; i++) {
-        /* 256 Y pixels of the macroblock */
+        /* 256 Y pixels */
         memcpy(y_dst, src, 256);
         src += 256;
         y_dst += 256;
 
-        /* 64 U pixels → V plane (swap for YV12) */
-        memcpy(v_dst, src, 64);
-        src += 64;
-        v_dst += 64;
-
-        /* 64 V pixels → U plane (swap for YV12) */
+        /* 64 U (Cb) pixels -> U plane slot (3rd plane of YV12) */
         memcpy(u_dst, src, 64);
         src += 64;
         u_dst += 64;
+
+        /* 64 V (Cr) pixels -> V plane slot (2nd plane of YV12) */
+        memcpy(v_dst, src, 64);
+        src += 64;
+        v_dst += 64;
     }
 
     return 0;
