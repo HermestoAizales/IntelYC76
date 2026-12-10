@@ -24,9 +24,15 @@
  *            resolution stays registry-only; GetFormat is unchanged.
  *   P4       SetFormat(reference resolution, reference format) -> applied:
  *            the pin switches back (idempotence).
- *   P5       GetNumberOfCapabilities -> 6 entries of sizeof(VIDEO_STREAM_
- *            CONFIG_CAPS); GetStreamCaps(0) == the configured reference
- *            type (EnumEntry rotation: index 0 = configured format).
+ *   P5       GetNumberOfCapabilities -> 2 entries of sizeof(VIDEO_STREAM_
+ *            CONFIG_CAPS) - ONLY the configured resolution (option C,
+ *            OBS black-video fix: the player's resolution dropdown is
+ *            built from this enumeration, so a registry-only resolution
+ *            can no longer be selected -> no S_OK-but-IGNORED trap ->
+ *            no black video). GetStreamCaps(0) == the configured
+ *            reference (index 0 = configured format), GetStreamCaps(1)
+ *            == same resolution / other format, GetStreamCaps(2) ->
+ *            E_INVALIDARG.
  *
  * Header/GUID notes (reduced 26100 SDK on this machine):
  *   - There is NO strmiids.h; the project's dshow\ds99.h replaces the
@@ -312,19 +318,40 @@ int wmain(int argc, wchar_t **argv)
                 CoTaskMemFree(back.pbFormat);    /* 'back' itself is on the stack */
             }
 
-            /* P5: enumeration - count/size + rotation index 0 = configured */
+            /* P5: enumeration - option C: ONLY the configured
+               resolution is listed. Count == YC76_NUM_FORMATS (2):
+               index 0 = configured format, index 1 = the other format
+               (same resolution); index 2 is out of range. This is the
+               OBS black-video fix - the resolution dropdown is built
+               from this enumeration, so a non-configured (registry-
+               only) resolution can no longer be selected -> no
+               S_OK-but-IGNORED trap -> no black video. */
             int count = 0, size = 0;
             hr = pSC->GetNumberOfCapabilities(&count, &size);
-            CHECK(SUCCEEDED(hr) && count == 6 &&
+            CHECK(SUCCEEDED(hr) && count == 2 &&
                   size == (int)sizeof(VIDEO_STREAM_CONFIG_CAPS),
-                  "P5 GetNumberOfCapabilities -> 6 x VIDEO_STREAM_CONFIG_CAPS");
+                  "P5 GetNumberOfCapabilities -> 2 x VIDEO_STREAM_CONFIG_CAPS (configured resolution only)");
             if (SUCCEEDED(hr) && count > 0 && size >= (int)sizeof(VIDEO_STREAM_CONFIG_CAPS)) {
                 BYTE scc[sizeof(VIDEO_STREAM_CONFIG_CAPS)];
                 AM_MEDIA_TYPE *cap0 = NULL;
                 hr = pSC->GetStreamCaps(0, &cap0, scc);
                 CHECK(SUCCEEDED(hr) && cap0 && CheckType(cap0, refW, refH, refYv12),
-                      "P5 GetStreamCaps(0) == configured reference (rotation)");
+                      "P5 GetStreamCaps(0) == configured reference (index 0 = configured format)");
                 FreeSmokeType(cap0);
+
+                if (count > 1) {
+                    AM_MEDIA_TYPE *cap1 = NULL;
+                    hr = pSC->GetStreamCaps(1, &cap1, scc);
+                    CHECK(SUCCEEDED(hr) && cap1 && CheckType(cap1, refW, refH, !refYv12),
+                          "P5 GetStreamCaps(1) == same resolution, other format");
+                    FreeSmokeType(cap1);
+                }
+
+                AM_MEDIA_TYPE *cap2 = NULL;
+                hr = pSC->GetStreamCaps(2, &cap2, scc);
+                CHECK(hr == E_INVALIDARG,
+                      "P5 GetStreamCaps(2) -> E_INVALIDARG (no trap resolution listed)");
+                if (cap2) FreeSmokeType(cap2);
             }
         }
 

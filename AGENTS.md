@@ -207,6 +207,43 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   Staged DLL: %TEMP%\opencode\yc76-stage\ - copy to
   dshow\build\Release\ once OBS is closed, then re-test OBS + VLC
   regression.
+- Option C - enumeration limited to the configured resolution
+  (2026-12-10, OBS resolution-dropdown trap, user decision): the
+  policy-v2 fix made 160x136 work in OBS, but the black-video trap
+  at OTHER resolutions remained: libdshowcapture builds OBS'
+  resolution dropdown from our GetStreamCaps enumeration, so
+  176x144 / 320x240 were selectable; picking one got SetFormat
+  S_OK-but-IGNORED (policy v2: resolution is the registry
+  contract), libdshowcapture trusted the S_OK (device.cpp only
+  checks FAILED(hr), never re-reads the type) and locked its
+  CapturePin to the requested subtype -> subtype mismatch ->
+  0x80040207 / 0x80040217 -> black video (verified: yc76.log
+  trace pid 36508 22:30-22:32 + OBS log 22-30-23). Fix (option C,
+  user's choice): GetStreamCaps / EnumEntry list ONLY the
+  configured resolution - index 0 = configured format, index 1 =
+  the other pixel format (both faces: 2026 GetStreamCaps + 1999
+  GetStreamCaps1999); GetNumberOfCapabilities (both faces) reports
+  YC76_NUM_FORMATS (2); index >= 2 -> E_INVALIDARG. The old
+  rotation through all 3 resolutions is gone. Effect: OBS'
+  dropdown can only offer the configured resolution (default
+  160x136) -> no trap entry -> no black video; a foreign
+  resolution hardcoded by a caller degrades gracefully (closest
+  = configured resolution -> SetFormat applies -> image). Other
+  resolutions stay one registry value away
+  (HKCU\Software\YC76Webcam\Resolution = 0/1/2, yc76cfg tool) +
+  app restart - webcam-driver-like. The legacy IAMVideoDevice
+  surface (GetNumberOfCaptureFormats/GetCaptureFormat) is
+  unchanged: OBS/MPC-BE/VLC do not use it and SetCaptureFormat
+  at non-configured resolutions is still policy-guarded. The
+  policy-v2 resolution guard in SetFormat / SelectFormat /
+  SetMediaType remains as the safety net. Built IN PLACE (no
+  player held the DLL): build green (only known warnings),
+  smoke_policy 21/21 PASS (new P5 checks: count == 2, index 0/1
+  at configured resolution, index 2 -> E_INVALIDARG), smoke_test
+  0 failures. Deployed to the registered path
+  dshow\build\Release\yc76filter.dll (236544 B, 22:53). Awaiting
+  user OBS re-test (dropdown: only 160x136) + VLC/MPC-BE
+  regression.
 - Policy-v2 regression test (tests/smoke_policy.cpp, 2026-12-10):
   COM-level gate without camera/OBS/graph. Builds against the project's
   ds99.h (/I..\dshow) with locally defined media GUIDs (reduced SDK has
@@ -217,8 +254,11 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   P1 GetFormat reference, P2 SetFormat(other format, same res) MUST be
   APPLIED (the OBS path), P3 SetFormat(other resolution) stays S_OK +
   IGNORED (before/after SameType compare - state-independent, so it
-  passes on v1 too), P4 reference restored, P5 6 x VIDEO_STREAM_CONFIG_
-  CAPS + rotation index 0 = configured. Build: cl /EHsc /MD /O2 /W3
+  passes on v1 too), P4 reference restored, P5 (updated for option C)
+  2 x VIDEO_STREAM_CONFIG_CAPS - only the configured resolution is
+  enumerated - + index 0 = configured + index 1 = same resolution /
+  other format + index 2 -> E_INVALIDARG (no trap resolution listed).
+  Build: cl /EHsc /MD /O2 /W3
   /I..\dshow smoke_policy.cpp /link ole32.lib /OUT:smoke_policy.exe;
   run: smoke_policy.exe [dll-path]. Verified 2026-12-10: staged v2 DLL
   = 19/19 PASS (exit 0); negative control against the still-registered

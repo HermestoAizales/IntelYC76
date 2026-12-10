@@ -649,29 +649,38 @@ void Yc76Pin::ApplyFormat(int width, int height, int fps, int formatIndex)
     InitMediaType();
 }
 
-/* 2026-12-10: GetStreamCaps enumeration rotation. Index 0 is the
-   configured format; the remaining entries follow in table order.
-   Rationale (live traces 21:30/21:32, pids 39588/37076): the 2026
-   quartz commits enumerated types through SetFormat in order and
-   keeps the LAST commit (VLC's sweep committed 160x136 YUY2,
-   160x136 YV12, 176x144 YV12, 320x240 YV12 and ended on mode 11
-   @ 3 fps), while MPC-BE simply takes index 0. Listing the
-   configured format first makes both callers converge on it. With
-   the default configuration (cfgIdx 0) the rotation is the identity
-   - the enumeration order players already see does not change. */
+/* 2026-12-10 (option C, OBS resolution-dropdown trap fix): enumerate
+   ONLY the configured resolution. Index 0 = configured format (MPC-BE
+   takes index 0), index 1 = the other pixel format; both at the
+   registry-configured resolution. GetNumberOfCapabilities reports
+   YC76_NUM_FORMATS (2) accordingly.
+   Why: the old enumeration rotated through all 3 resolutions x 2
+   formats. libdshowcapture/OBS builds its resolution dropdown from
+   this list, so 176x144 / 320x240 were selectable - but SetFormat
+   answered those S_OK-but-IGNORED (policy v2: resolution is the
+   registry contract). libdshowcapture TRUSTS the S_OK (device.cpp
+   only checks FAILED(hr), never re-reads the type) and locks its
+   CapturePin to the requested type's subtype; our pin kept emitting
+   the configured resolution's type -> CapturePin::IsValidMediaType
+   subtype mismatch (capture-filter.cpp:328) -> ConnectDirect
+   VFW_E_CANNOT_CONNECT (0x80040207) / RenderStream
+   VFW_E_NO_ACCEPTABLE_TYPES (0x80040217) -> black video in OBS
+   (live trace pid 36508, 22:30-22:32). Listing only the configured
+   resolution removes the trap at its source: the dropdown can no
+   longer offer a resolution the filter will not deliver. Other
+   resolutions stay one registry value away (HKCU\Software\YC76Webcam
+   Resolution = 0/1/2). The policy-v2 resolution guard in SetFormat /
+   SelectFormat remains as the safety net for hardcoded requests. */
 void Yc76Pin::EnumEntry(int iIndex, int *pResIndex, int *pFmtIndex) const
 {
-    const int total = YC76_NUM_RESOLUTIONS * YC76_NUM_FORMATS;
     if (!pResIndex || !pFmtIndex) return;
-    if (iIndex < 0 || iIndex >= total) {
+    if (iIndex < 0 || iIndex >= YC76_NUM_FORMATS) {
         *pResIndex = -1;
         *pFmtIndex = -1;
         return;
     }
-    const int cfgIdx = m_cfgResIndex * YC76_NUM_FORMATS + m_cfgFmtIndex;
-    const int tableIdx = (cfgIdx + iIndex) % total;
-    *pResIndex = tableIdx / YC76_NUM_FORMATS;
-    *pFmtIndex = tableIdx % YC76_NUM_FORMATS;
+    *pResIndex = m_cfgResIndex;
+    *pFmtIndex = (m_cfgFmtIndex + iIndex) % YC76_NUM_FORMATS;
 }
 
 void Yc76Pin::Teardown(void)
@@ -768,9 +777,12 @@ Yc76Pin::Yc76Pin(HRESULT *phr, CSource *pFilter) :
        RESOLUTION is this filter's contract - caller requests at
        another resolution are answered S_OK but not applied. The pixel
        format within the configured resolution is NEGOTIABLE (SetFormat
-       / ipin SetMediaType / SelectFormat apply it). GetStreamCaps
-       still lists the configured format first; change the defaults
-       via the registry above. */
+       / ipin SetMediaType / SelectFormat apply it. Option C
+       (2026-12-10): GetStreamCaps lists ONLY the configured
+       resolution (configured format first, then the other format),
+       so a player's resolution dropdown cannot offer a resolution
+       that would be ignored -> no OBS black-video trap. Change the
+       defaults via the registry above. */
     m_cfgResIndex = resIndex;
     m_cfgFmtIndex = fmtIndex;
 
@@ -863,10 +875,13 @@ STDMETHODIMP Yc76Pin::GetFormat(AM_MEDIA_TYPE **ppmt)
 STDMETHODIMP Yc76Pin::GetNumberOfCapabilities(int *piCount, int *piSize)
 {
     if (!piCount || !piSize) return E_POINTER;
-    *piCount = YC76_NUM_RESOLUTIONS * YC76_NUM_FORMATS;
+    /* Option C (2026-12-10): only the configured resolution is
+       enumerated - YC76_NUM_FORMATS entries (configured format first,
+       then the other). See EnumEntry. */
+    *piCount = YC76_NUM_FORMATS;
     *piSize = sizeof(VIDEO_STREAM_CONFIG_CAPS);
     Yc76Log("streamconfig2026 GetNumberOfCapabilities -> %d",
-            YC76_NUM_RESOLUTIONS * YC76_NUM_FORMATS);
+            YC76_NUM_FORMATS);
     return S_OK;
 }
 
@@ -876,7 +891,9 @@ STDMETHODIMP Yc76Pin::GetStreamCaps(int iIndex, AM_MEDIA_TYPE **ppmt, BYTE *pSCC
 
     if (!ppmt) return E_POINTER;
 
-    /* Rotation (2026-12-10): configured format first - see EnumEntry. */
+    /* Option C (2026-12-10): only the configured resolution is
+       enumerated - index 0 = configured format, index 1 = the other
+       format. See EnumEntry. */
     EnumEntry(iIndex, &resIndex, &fmtIndex);
 
     if (resIndex < 0 || resIndex >= (int)YC76_NUM_RESOLUTIONS) return E_INVALIDARG;
@@ -1124,7 +1141,9 @@ STDMETHODIMP Yc76Pin::GetNumberOfCapabilities1999(int *piCount, int *piSize,
     /* Classic GetNumberOfCapabilities. */
     if (!piCount || !piSize) return E_POINTER;
 
-    *piCount = YC76_NUM_RESOLUTIONS * YC76_NUM_FORMATS;
+    /* Option C (2026-12-10): only the configured resolution is
+       enumerated - YC76_NUM_FORMATS entries. See EnumEntry. */
+    *piCount = YC76_NUM_FORMATS;
     *piSize = sizeof(VIDEO_STREAM_CONFIG_CAPS);
     return S_OK;
 }
@@ -1169,7 +1188,9 @@ STDMETHODIMP Yc76Pin::GetStreamCaps1999(LONGLONG iIndex, AM_MEDIA_TYPE **ppmt, B
     /* Classic GetStreamCaps. */
     if (!ppmt) return E_POINTER;
 
-    /* Rotation (2026-12-10): configured format first - see EnumEntry. */
+    /* Option C (2026-12-10): only the configured resolution is
+       enumerated - index 0 = configured format, index 1 = the other
+       format. See EnumEntry. */
     int resIndex, fmtIndex;
     EnumEntry((int)iIndex, &resIndex, &fmtIndex);
 
