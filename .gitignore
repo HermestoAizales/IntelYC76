@@ -17,3 +17,14 @@ Thumbs.db
 *.lib
 *.dll
 *.exe
+
+# Test artifacts: captures, screenshots, trace logs (regenerable)
+tests/*.raw
+tests/*.png
+tests/*.bmp
+tests/*_trace.txt
+tests/capture_out*.txt
+tests/verify*_out.txt
+
+# Local backup archives
+*.zip

@@ -13,7 +13,7 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{E35D8B60-1B4C-4E8A-9B2F-7C3A1D5E6F8A}</ProjectGuid>
     <RootNamespace>yc76filter</RootNamespace>
-    <WindowsTargetPlatformVersion>10.0.22621.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
@@ -26,7 +26,7 @@
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
     <PlatformToolset>v143</PlatformToolset>
-    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
@@ -39,14 +39,17 @@
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
       <PreprocessorDefinitions>_DEBUG;_WINDOWS;_USRDLL;YC76FILTER_EXPORTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(WindowsSDK_IncludePath);..\include;..\dshow;..\..\libusb\include;..\..\baseclasses;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(WindowsSDK_IncludePath);..\include;..\dshow;$(ProjectDir)..\libusb\include;$(ProjectDir)..\baseclasses;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <ModuleDefinitionFile>yc76.def</ModuleDefinitionFile>
-      <AdditionalDependencies>strmbase.lib;libusb-1.0.lib;ole32.lib;oleaut32.lib;winmm.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(WindowsSDK_LibraryPath)\x64;..\..\libusb\lib;..\..\baseclasses\Release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>strmiids.lib;libusb-1.0-static.lib;ole32.lib;oleaut32.lib;winmm.lib;advapi32.lib;setupapi.lib;cfgmgr32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(WindowsSDK_LibraryPath)\x64;$(ProjectDir)..\libusb\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <!-- libusb 1.0.30 is linked statically (libusb-1.0-static.lib, built
+           with /MD from the official msvc project): no external
+           libusb-1.0.dll dependency, the filter loads from any host. -->
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -56,7 +59,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>NDEBUG;_WINDOWS;_USRDLL;YC76FILTER_EXPORTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(WindowsSDK_IncludePath);..\include;..\dshow;..\..\libusb\include;..\..\baseclasses;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(WindowsSDK_IncludePath);..\include;..\dshow;$(ProjectDir)..\libusb\include;$(ProjectDir)..\baseclasses;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
     </ClCompile>
     <Link>
@@ -64,14 +67,27 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>yc76.def</ModuleDefinitionFile>
-      <AdditionalDependencies>strmbase.lib;libusb-1.0.lib;ole32.lib;oleaut32.lib;winmm.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(WindowsSDK_LibraryPath)\x64;..\..\libusb\lib;..\..\baseclasses\Release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>strmiids.lib;libusb-1.0-static.lib;ole32.lib;oleaut32.lib;winmm.lib;advapi32.lib;setupapi.lib;cfgmgr32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(WindowsSDK_LibraryPath)\x64;$(ProjectDir)..\libusb\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <!-- libusb 1.0.30 is linked statically (libusb-1.0-static.lib, built
+           with /MD from the official msvc project): no external
+           libusb-1.0.dll dependency, the filter loads from any host. -->
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\src\yc76_usb.c" />
     <ClCompile Include="..\src\yc76_video.c" />
+    <ClCompile Include="..\src\yc76_stream.c" />
     <ClCompile Include="Yc76Filter.cpp" />
+    <ClCompile Include="..\baseclasses\combase.cpp" />
+    <ClCompile Include="..\baseclasses\wxutil.cpp" />
+    <ClCompile Include="..\baseclasses\wxlist.cpp" />
+    <ClCompile Include="..\baseclasses\amfilter.cpp" />
+    <ClCompile Include="..\baseclasses\source.cpp" />
+    <ClCompile Include="..\baseclasses\mtype.cpp" />
+    <ClCompile Include="..\baseclasses\dllsetup.cpp" />
+    <ClCompile Include="..\baseclasses\wxdebug.cpp" />
+    <ClCompile Include="..\baseclasses\pstream.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\include\yc76.h" />
@@ -82,5 +98,12 @@
   <ItemGroup>
     <None Include="Yc76.def" />
   </ItemGroup>
+  <!-- Copy vendored libusb next to the DLL after every build so the
+       runtime-loaded copy matches the libusb-1.0.lib that was linked. -->
+  <Target Name="CopyLibusbDLL" AfterTargets="Build">
+    <Copy SourceFiles="$(ProjectDir)..\libusb\lib\libusb-1.0.dll"
+          DestinationFiles="$(OutDir)libusb-1.0.dll"
+          SkipUnchangedFiles="true" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -9,6 +9,7 @@
 #define YC76_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 /* USB Identification */
 #define YC76_VID             0x04C8
@@ -82,7 +83,7 @@
 #define YC76_PACKETS_PER_URB 32
 
 /* KONICA420 Format Constants */
-/* No header — USB data is pure YUV420 planar */
+#define YC76_HEADER_SIZE     960     /* Per-frame header size */
 
 /* Resolution Mode Configuration */
 typedef struct {
@@ -118,10 +119,19 @@ static const yc76_mode_t yc76_modes[] = {
 #define YC76_STATUS_DROP        0x01
 #define YC76_STATUS_BUTTON      0x40
 
+/* Forward declarations (defined by libusb once libusb.h is included) */
+struct libusb_device_handle;
+struct libusb_context;
+struct libusb_transfer;
+
 /* Device State */
 typedef struct {
     struct libusb_device_handle *handle;
     struct libusb_context       *ctx;
+    struct libusb_transfer      *urbs[YC76_NUM_URBS];
+    volatile int                 stop_pending;  /* internal stop synchronization */
+    void                        *event_thread;   /* event-handling thread (opaque handle) */
+    volatile int                 event_running;  /* 1 = event thread is looping */
     uint8_t                      curr_mode;
     int                          streaming;
     /* Statistics */
@@ -137,5 +147,48 @@ typedef struct {
 #define YC76_ERR_BOOT_TIMEOUT   -3
 #define YC76_ERR_INVALID_PARAM  -4
 #define YC76_ERR_STREAMING      -5
+
+
+#ifdef __cplusplus
+
+extern "C" {
+
+#endif
+
+/* Function prototypes (usb/stream layer) */
+typedef void (*yc76_frame_cb)(const uint8_t *data, size_t len,
+                              uint8_t frame_num, void *user_data);
+
+int  yc76_frame_init(void);
+void yc76_frame_reset(void);
+void yc76_frame_release(void);
+void yc76_set_frame_callback(yc76_frame_cb cb, void *user_data);
+
+int  yc76_start_stream(yc76_dev_t *dev);
+int  yc76_stop_stream(yc76_dev_t *dev);
+int  yc76_process_events(yc76_dev_t *dev);
+
+/* USB functions (usb layer) */
+int  yc76_find_device(yc76_dev_t *dev);
+int  yc76_init_device(yc76_dev_t *dev);
+int  yc76_set_stream(yc76_dev_t *dev, int on);
+int  yc76_set_mode(yc76_dev_t *dev, uint8_t mode_index);
+void yc76_close(yc76_dev_t *dev);
+
+/* Video functions (video layer) */
+int  yc76_yuv420p_to_planes(const uint8_t *frame_data, size_t frame_len,
+                           uint8_t *y_dst, uint8_t *u_dst, uint8_t *v_dst,
+                           uint16_t width, uint16_t height);
+int  yc76_yuv420p_to_yv12(const uint8_t *frame_data, size_t frame_len,
+                         uint8_t *dst, uint16_t width, uint16_t height);
+int  yc76_yuv420p_to_yuy2(const uint8_t *y_plane, const uint8_t *u_plane,
+                         const uint8_t *v_plane, uint8_t *dst,
+                         uint16_t width, uint16_t height);
+
+#ifdef __cplusplus
+
+} /* extern "C" */
+
+#endif
 
 #endif /* YC76_H */

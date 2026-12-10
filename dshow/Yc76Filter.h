@@ -4,18 +4,139 @@
  * Exposes the YC76 camera as a DirectShow capture device.
  * Compatible with Windows Camera app, Teams, Zoom, etc.
  *
- * Build with Visual Studio + Windows SDK + WDK.
- * Requires DirectShow BaseClasses (strmbase.lib).
+ * USB streaming is driven through the base class worker thread:
+ *   OnThreadCreate()  - find/initialize device, start isoc stream, register frame callback
+ *   OnThreadDestroy() - stop isoc stream, close device
+ * The libusb worker thread invokes the frame callback; the callback converts
+ * the frame and stores it; the base class worker thread copies it into a
+ * media sample in FillBuffer().
  */
 
 #ifndef YC76FILTER_H
 #define YC76FILTER_H
 
+#include <windows.h>
 #include <streams.h>
-#include <strmif.h>
-#include <videoacc.h>
+#include <ds99.h>
 #include <dvdmedia.h>
+
+#include "wxdebug.h"    // NAME macro
+#include "wxutil.h"     // CCritSec, CAutoLock, CAMThread
+#include "combase.h"    // CUnknown, CBaseObject, DECLARE_IUNKNOWN, GetInterface
+#include "mtype.h"      // CMediaType
+#include "amfilter.h"   // CBaseMediaFilter, CBaseFilter, CBaseOutputPin
+#include "source.h"     // CSource, CSourceStream
+#include <vfw.h>        // CAPSTATUS, FOURCC/MAKEFOURCC (26100 vfw.h is
+                        // trimmed: CAPFORMAT/CAPSIZE/VIDEOCAPS are gone,
+                        // so the classic versions are defined below)
+
 #include "Yc76Guids.h"
+#include "yc76.h"
+
+/* ------------------------------------------------------------------------
+ * Classic VFW capture structures (stable layout since 1993).
+ *
+ * Deliberately fixed-ANSI (char) sized: classic third-party players are
+ * ANSI builds and pass buffers sized for the ANSI layout; writing into
+ * a UNICODE player's (larger) buffer is overflow-safe, the reverse
+ * would not be.
+ * ------------------------------------------------------------------------ */
+typedef struct {
+    char szDriver[32];
+    char szDesc[512];
+    char szQual[32];
+    char szCursor[32];
+    char szReserved1[64];
+    WORD wDriverVersion[4];
+    char szord[4];
+    WORD wMaxVideoWidth;
+    WORD wMaxVideoHeight;
+    WORD wMinVideoWidth;
+    WORD wMinVideoHeight;
+    DWORD dwMaxScale;
+    DWORD dwFrameRateResolution;
+    WORD  vPortCount;   /* WORD per vfw.h. This struct mirrors the
+                            modern 704-byte VIDEOCAPSA layout
+                            field-for-field, so sizeof(*pCap) equals
+                            the player's 704-byte buffer exactly. */
+} YC76_VIDEOCAPS;
+
+typedef struct {
+    WORD wMaxVideoWidth;
+    WORD wMaxVideoHeight;
+} YC76_CAPSIZE;
+
+typedef struct {
+    FOURCC fccType;
+    WORD wResWidth;
+    WORD wResHeight;
+    WORD wMinWidth;
+    WORD wMaxWidth;
+    WORD wMinHeight;
+    WORD wMaxHeight;
+    long dwMinFPSGeneration;
+    long dwMaxFPSGeneration;
+    long wAvgTimePerFrame;
+    long dwMaxDataRate;
+} YC76_CAPFORMAT;
+
+/* Classic 1999 IAMStreamConfig face, exposed on the classic GUID
+ * 31EFAC30. 26100 KEEPS the classic vtable order (verified in
+ * um\strmif.h: SetFormat@3, GetFormat@4, GetNumberOfCapabilities@5,
+ * GetStreamCaps@6), so this face and the C6E13340 face share the
+ * same layout; the split exists only because 26100 reassigned
+ * 31EFAC30 to IKsPropertySet and the 2026 quartz graph manager QIs
+ * pins with it (Set/Get/QuerySupported). The *1999 methods therefore
+ * dispatch each slot on argument shape: 2026 KS calls become a safe
+ * E_PROP_SET_UNSUPPORTED no-op, classic calls (VLC, MPC-BE) run the
+ * real implementation. Method names here are ABI-irrelevant; only
+ * the vtable order matters. */
+struct IAMStreamConfig1999 : public IUnknown
+{
+    /* 2026 IKsPropertySet::Set(REFGUID, ULONG, ...) occupies this same
+       slot: RDX = &PropSet, R8 = PropID. The classic GetFormat passes
+       only ppmt (ulPropId is garbage then, never read on the classic
+       path). */
+    virtual HRESULT STDMETHODCALLTYPE GetFormat1999(AM_MEDIA_TYPE **ppmt, ULONG ulPropId) = 0;
+    /* 2026 IKsPropertySet::Get(REFGUID, ULONG, LPVOID, ULONG, LPBYTE,
+       ULONG, LPVOID, ULONG, ULONG*) shares this slot: RDX = &PropSet
+       (piCount), R8 = PropId (piSize), R9 = pPropertySets, args 5-9
+       on the stack. The classic 1999 call passes only the first two
+       arguments; the rest is garbage then and is never read on the
+       classic path. */
+    virtual HRESULT STDMETHODCALLTYPE GetNumberOfCapabilities1999(
+        int *piCount, int *piSize,
+        void *pPropertySets, ULONG PropertySetLength,
+        void *pInstance, ULONG InstanceLength,
+        void *pPropertyData, ULONG PropertyDataLength,
+        ULONG *pBytesReturned) = 0;
+    /* 64-BIT first parameter: the 2026
+       IKsPropertySet::QuerySupported(REFGUID, ULONG, ULONG*) ABI puts
+       &PropSet (a full 64-bit pointer) in RDX. A 32-bit `int` here
+       truncates it and the sign-extending cast back to a pointer
+       corrupts the address (AV). Classic GetStreamCaps passes a small
+       index, which fits fine. */
+    virtual HRESULT STDMETHODCALLTYPE GetStreamCaps1999(LONGLONG iIndex, AM_MEDIA_TYPE **ppmt, BYTE *pSCC) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetFormat1999(AM_MEDIA_TYPE *pmt) = 0;
+};
+
+/* Classic IAMVideoDevice (1999). The 26100 SDK removed it (its GUID
+ * 37D84F60 was reassigned to IPersistPropertyBag); declare the stable
+ * 11-method vtable locally. */
+struct IAMVideoDevice : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE GetCapabilities(YC76_VIDEOCAPS *pCap) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetNumberOfCaptureFormats(int *piFormats) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCaptureFormat(int iFormat, YC76_CAPFORMAT *pFormat) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetCaptureFormat(int iFormat, LPCSTR sFormat) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCaptureSizes(int iFormat, YC76_CAPSIZE *pSize) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPreviewResolution(LPCSTR sDevice, LPSTR pName) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPreviewScale(LPCSTR sDevice, BOOL fScale) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPreviewWindow(LPCSTR sDevice, HWND hWnd) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCaptureSetup(LPCSTR sDevice, CAPSTATUS *pStatus) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetCaptureSetup(LPCSTR sDevice, CAPSTATUS *pStatus) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetVideoPinName(LPCSTR sDevice, LPSTR pName, int cchName) = 0;
+};
 
 /* Filter name */
 #define FILTER_NAME         L"Intel YC76 Digital Color Camera"
@@ -33,84 +154,163 @@ typedef struct {
     int fps;
 } yc76_resolution_t;
 
+/* 160 wide is delivered at its true validated size 160x136: the 160-wide
+   sensor modes read out 136 rows (160x120b, 85 x 384-byte blocks). The
+   120-row variants (modes 0/1/4) are not 16x16-block aligned and decode
+   distorted. 136 rows / 115,200-byte 320x240 are the validated shapes. */
 static const yc76_resolution_t YC76_RESOLUTIONS[] = {
-    { 160, 120, 15 },
+    { 160, 136, 15 },
     { 176, 144, 15 },
     { 320, 240, 10 },
 };
 
 #define YC76_NUM_RESOLUTIONS (sizeof(YC76_RESOLUTIONS) / sizeof(YC76_RESOLUTIONS[0]))
 
+/* 100ns ticks per second */
+#define YC76_TICKS_PER_SEC   10000000L
+
+/* Classic camera-control properties (IAMCameraControl, C6E13370-30AC-...).
+   The 26100 SDK no longer ships the 1999 GetCameraControl enum; the
+   values are stable since 1999 and must match what the players send. */
+enum {
+    YC76_CC_BRIGHTNESS    = 0,
+    YC76_CC_CONTRAST      = 1,
+    YC76_CC_SATURATION    = 2,
+    YC76_CC_SHARPNESS     = 3,
+    YC76_CC_GAMMA         = 4,
+    YC76_CC_WHITE_BALANCE = 5,
+    YC76_CC_BACKLIGHT     = 6,
+    YC76_CC_GAIN          = 7
+};
+
+/* Classic camera-control flags: 0 = manual (the only mode this camera
+   has - the Konica registers are plain values, no auto mode). */
+#define YC76_CC_FLAGS_MANUAL  0x0000
+#define YC76_CC_FLAGS_AUTO    0x0001
+
 /* ========================================================================
  * Yc76Pin - Output pin
  * ======================================================================== */
 
-class Yc76Pin : public CSourcePin
+class Yc76Pin : public CSourceStream
                  , public IAMStreamConfig
+                 , public IAMStreamConfig1999
                  , public IAMVideoControl
+                 , public IAMCameraControl
 {
 public:
     Yc76Pin(HRESULT *phr, CSource *pFilter);
     virtual ~Yc76Pin();
 
-    /* IUnknown */
+    /* Outer-nondelegating IUnknown (via the COM object itself) so the
+       extra IUnknown paths from IAMStreamConfig/IAMVideoControl
+       (which CBasePin's DECLARE_IUNKNOWN does not cover) are concrete. */
     DECLARE_IUNKNOWN;
 
-    /* IAMStreamConfig */
+    /* Current negotiated format (read-only; used by the filter's
+       IAMVideoDevice implementation). */
+    int CurrentWidth(void) const { return m_width; }
+    int CurrentHeight(void) const { return m_height; }
+    int CurrentFps(void) const { return m_fps; }
+
+    /* IAMStreamConfig (2026 layout, GUID C6E13340 - 2026 callers only) */
     HRESULT WINAPI SetFormat(AM_MEDIA_TYPE *pmt) override;
     HRESULT WINAPI GetFormat(AM_MEDIA_TYPE **ppmt) override;
     HRESULT WINAPI GetNumberOfCapabilities(int *piCount, int *piSize) override;
     HRESULT WINAPI GetStreamCaps(int iIndex, AM_MEDIA_TYPE **ppmt, BYTE *pSCC) override;
 
+    /* IAMStreamConfig1999 (1999 layout, GUID 31EFAC30). Slots 3-5
+       double as IKsPropertySet Set/Get/QuerySupported for 2026 callers
+       hitting the same GUID; each entry dispatches on the argument
+       shape (see the .cpp) and routes 2026 KS calls to a safe no-op. */
+    HRESULT WINAPI GetFormat1999(AM_MEDIA_TYPE **ppmt, ULONG ulPropId) override;
+    HRESULT WINAPI GetNumberOfCapabilities1999(
+        int *piCount, int *piSize,
+        void *pPropertySets, ULONG PropertySetLength,
+        void *pInstance, ULONG InstanceLength,
+        void *pPropertyData, ULONG PropertyDataLength,
+        ULONG *pBytesReturned) override;
+    HRESULT WINAPI GetStreamCaps1999(LONGLONG iIndex, AM_MEDIA_TYPE **ppmt, BYTE *pSCC) override;
+    HRESULT WINAPI SetFormat1999(AM_MEDIA_TYPE *pmt) override;
+
     /* IAMVideoControl */
     HRESULT WINAPI GetCaps(IPin *pPin, long *pCapsFlags) override;
-    HRESULT WINAPI GetCurrentActualFrameRate(IPin *pPin, long *pActualFrameRate) override;
-    HRESULT WINAPI GetMaxAvailableFrameRate(IPin *pPin, int iIndex, long *pMaxRate) override;
+    HRESULT WINAPI SetMode(IPin *pPin, long Mode) override;
+    HRESULT WINAPI GetMode(IPin *pPin, long *pMode) override;
+    HRESULT WINAPI GetCurrentActualFrameRate(IPin *pPin, LONGLONG *pActualFrameRate) override;
+    HRESULT WINAPI GetMaxAvailableFrameRate(IPin *pPin, long iIndex, SIZE Dimensions, LONGLONG *pMaxRate) override;
+    HRESULT WINAPI GetFrameRateList(IPin *pPin, long iIndex, SIZE Dimensions, long *pListSize, LONGLONG **pFrameRates) override;
 
-    /* CBasePin overrides */
-    HRESULT Active(void) override;
-    HRESULT Inactive(void) override;
-    HRESULT DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERTIES *ppropInputRequest) override;
+    /* IAMCameraControl (C6E13370): classic camera adjustments
+       (brightness / contrast / saturation / sharpness / white balance)
+       backed by the Konica register map. */
+    HRESULT WINAPI GetRange(long Property, long *pMin, long *pMax,
+                            long *pSteppingDelta, long *pDefault,
+                            long *pCapsFlags) override;
+    HRESULT WINAPI Set(long Property, long lValue, long Flags) override;
+    HRESULT WINAPI Get(long Property, long *lValue, long *Flags) override;
+
+    /* Called from the filter's IAMVideoDevice::SetCaptureFormat. */
+    HRESULT SelectFormat(int resIndex, int fmtIndex);
+
+protected:
+    /* CSourceStream overrides */
+    HRESULT FillBuffer(IMediaSample *pSamp) override;
+    HRESULT OnThreadCreate(void) override;
+    HRESULT OnThreadDestroy(void) override;
+
+    /* Media type negotiation */
+    HRESULT GetMediaType(int iPosition, CMediaType *pMediaType) override;   /* single type */
+    /* 1-arg "current type" (the connected type, as set by
+       SetMediaType). */
+    HRESULT GetMediaType(CMediaType *pMediaType) override;
+    /* Dual-era negotiation (see the YC76_*_1996 constants in the
+       .cpp): the base CSourceStream::CheckMediaType exact-matches
+       the 1-arg GetMediaType and would reject the classic 1996/1999
+       GUID variants that 1996-era receivers (the 1996
+       VideoRenderer) propose; this accepts both families. */
     HRESULT CheckMediaType(const CMediaType *pmt) override;
     HRESULT SetMediaType(const CMediaType *pmt) override;
+    HRESULT DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERTIES *ppropInputRequest) override;
 
-    /* Frame delivery (called from USB thread) */
-    HRESULT DeliverFrame(BYTE *data, DWORD length, REFERENCE_TIME rtStart, REFERENCE_TIME rtStop);
-
-    /* USB integration */
-    HRESULT StartUsbStream(void);
-    void StopUsbStream(void);
+    /* IPin interfaces exposed via the base class */
+    STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, __deref_out void **ppv) override;
+    STDMETHODIMP_(ULONG) NonDelegatingAddRef() override;
+    STDMETHODIMP_(ULONG) NonDelegatingRelease() override;
 
 private:
     /* Current format */
     int m_width;
     int m_height;
     int m_fps;
-    int m_formatIndex;  /* YUY2 or YV12 */
+    int m_formatIndex;  /* YC76_FORMAT_YUY2 or YC76_FORMAT_YV12 */
     CMediaType m_mt;
-
-    /* USB stream state */
-    HANDLE m_hUsbThread;
-    HANDLE m_hStopEvent;
-    CRITICAL_SECTION m_csQueue;
-
-    /* Frame queue (simple) */
-    BYTE *m_frameBuffer;
-    DWORD m_frameLength;
-    REFERENCE_TIME m_rtStart;
-    REFERENCE_TIME m_rtStop;
-    BOOL m_bNewFrame;
-
-    /* Frame timing */
     REFERENCE_TIME m_rtFrameLength;
 
-    /* Thread */
-    static DWORD WINAPI UsbThreadProc(LPVOID lpParam);
-    void UsbThread(void);
+    /* USB device state (owned here, driven by OnThreadCreate/Destroy) */
+    yc76_dev_t m_dev;
+    BOOL m_bUsbStarted;
 
-    /* Format helpers */
+    /* Frame delivery state */
+    CCritSec m_csQueue;
+    BYTE *m_frameBuffer;      /* converted frame, owned by the pin */
+    DWORD m_frameLength;
+    HANDLE m_hFrameEvent;     /* signalled on every complete frame */
+    BOOL m_bNewFrame;
+    REFERENCE_TIME m_rtStart; /* incremental sample timing */
+
+    /* Scratch buffers for conversion (owned by the pin) */
+    BYTE *m_pYPlane;   /* width * height */
+    BYTE *m_pUPlane;   /* (width/2) * (height/2) */
+    BYTE *m_pVPlane;   /* (width/2) * (height/2) */
+
+    /* Static callback registered with the USB layer; user_data = this */
+    static void FrameCallback(const uint8_t *data, size_t len, uint8_t frame_num, void *user_data);
+
     void InitMediaType(void);
-    void UpdateMediaType(void);
+    void Teardown(void);
+    void ApplyFormat(int width, int height, int fps, int formatIndex);
+    HRESULT FindModeForFormat(uint8_t *pModeIndex) const;
 };
 
 /* ========================================================================
@@ -120,6 +320,8 @@ private:
 class Yc76SourceFilter : public CSource
                          , public IAMFilterMiscFlags
                          , public IKsPropertySet
+                         , public IAMVideoDevice
+                         , public IAMCameraControl
 {
 public:
     static CUnknown * WINAPI CreateInstance(LPUNKNOWN pUnk, HRESULT *phr);
@@ -128,14 +330,37 @@ public:
     /* IAMFilterMiscFlags */
     ULONG WINAPI GetMiscFlags(void) override { return AM_FILTER_MISC_FLAGS_IS_SOURCE; }
 
+    /* IAMVideoDevice (classic; third-party players and the camera UIs
+       QI it to get device name / format list / preview metadata). */
+    HRESULT WINAPI GetCapabilities(YC76_VIDEOCAPS *pCap) override;
+    HRESULT WINAPI GetNumberOfCaptureFormats(int *piFormats) override;
+    HRESULT WINAPI GetCaptureFormat(int iFormat, YC76_CAPFORMAT *pFormat) override;
+    HRESULT WINAPI SetCaptureFormat(int iFormat, LPCSTR sFormat) override;
+    HRESULT WINAPI GetCaptureSizes(int iFormat, YC76_CAPSIZE *pSize) override;
+    HRESULT WINAPI GetPreviewResolution(LPCSTR sDevice, LPSTR pName) override;
+    HRESULT WINAPI SetPreviewScale(LPCSTR sDevice, BOOL fScale) override;
+    HRESULT WINAPI SetPreviewWindow(LPCSTR sDevice, HWND hWnd) override;
+    HRESULT WINAPI GetCaptureSetup(LPCSTR sDevice, CAPSTATUS *pStatus) override;
+    HRESULT WINAPI SetCaptureSetup(LPCSTR sDevice, CAPSTATUS *pStatus) override;
+    HRESULT WINAPI GetVideoPinName(LPCSTR sDevice, LPSTR pName, int cchName) override;
+
     /* IKsPropertySet (minimal, for UVC compatibility) */
     HRESULT WINAPI Set(REFGUID guidPropSet, DWORD dwPropID, LPVOID pInstanceData, DWORD cbInstanceData, LPVOID pPropData, DWORD cbPropData) override;
     HRESULT WINAPI Get(REFGUID guidPropSet, DWORD dwPropID, LPVOID pInstanceData, DWORD cbInstanceData, LPVOID pPropData, DWORD cbPropData, DWORD *pcbReturned) override;
     HRESULT WINAPI QuerySupported(REFGUID guidPropSet, DWORD dwPropID, DWORD *pTypeSupport) override;
 
-    /* USB device management */
-    HRESULT InitializeDevice(void);
-    void ReleaseDevice(void);
+    /* IAMCameraControl: delegates to the pin (which owns the USB
+       device). Some players QI the controls on the filter. */
+    HRESULT WINAPI GetRange(long Property, long *pMin, long *pMax,
+                            long *pSteppingDelta, long *pDefault,
+                            long *pCapsFlags) override;
+    HRESULT WINAPI Set(long Property, long lValue, long Flags) override;
+    HRESULT WINAPI Get(long Property, long *lValue, long *Flags) override;
+
+protected:
+    STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, __deref_out void **ppv) override;
+    STDMETHODIMP_(ULONG) NonDelegatingAddRef() override;
+    STDMETHODIMP_(ULONG) NonDelegatingRelease() override;
 
 private:
     Yc76SourceFilter(LPUNKNOWN pUnk, HRESULT *phr);

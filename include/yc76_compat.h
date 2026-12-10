@@ -10,7 +10,6 @@
 #ifdef _WIN32
     /* Windows */
     #include <windows.h>
-    #include <winsock2.h>
     #include <stdint.h>
 
     #define YC76_EXPORT __declspec(dllexport)

@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "yc76_compat.h"
 #include <libusb-1.0/libusb.h>
 #include "yc76.h"
 
@@ -179,7 +179,7 @@ int yc76_find_device(yc76_dev_t *dev)
                     libusb_error_name(ret));
             /* Continue anyway — might already be detached */
         } else {
-            usleep(100000); /* 100ms for driver unload to settle */
+            yc76_sleep_ms(100); /* wait for driver unload to settle */
         }
     }
 
@@ -217,14 +217,14 @@ int yc76_init_device(yc76_dev_t *dev)
 
     printf("Waiting for chip boot (%d ms)...\n", YC76_BOOT_WAIT_MS);
     fflush(stdout);
-    usleep((useconds_t)YC76_BOOT_WAIT_MS * 1000);
+    yc76_sleep_ms(YC76_BOOT_WAIT_MS);
 
     /* Poll boot status register */
     for (i = 0; i < YC76_BOOT_MAX_POLL; i++) {
         uint8_t buf[2];
         ret = libusb_control_transfer(dev->handle,
-            LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE | LIBUSB_ENDPOINT_IN,
-            0x03, 0, YC76_REG_BOOT_STATUS, buf, 2, YC76_TIMEOUT_MS);
+            YC76_REQTYPE_READ,
+            YC76_REQ_REG_READ, 0, YC76_REG_BOOT_STATUS, buf, 2, YC76_TIMEOUT_MS);
         if (ret < 0) {
             fprintf(stderr, "Failed to read boot status (ret=%d = %s)\n",
                     ret, libusb_error_name(ret));
@@ -239,7 +239,7 @@ int yc76_init_device(yc76_dev_t *dev)
             break;
         }
 
-        usleep(YC76_BOOT_POLL_MS * 1000);
+        yc76_sleep_ms(YC76_BOOT_POLL_MS);
     }
 
     if (status != YC76_BOOT_READY) {

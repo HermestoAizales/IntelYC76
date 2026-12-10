@@ -47,43 +47,43 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
     └── yc76_sniff.c       # USB protocol sniffer (works)
 ```
 
-## Current Status (2026-06-25)
+## Current Status (2026-11-22, Windows x64)
 
-### Working
-- Linux build: yc76ctl compiles cleanly on ARM64
-- USB device enumeration: finds camera at bus 2 device 16
-- USB sniffer: directly read registers via libusb (all 8 regs verified)
-- V4L2 driver: gspca_konica works, camera outputs 320x240 YUV420
-- Raw capture: obtained 115200-byte YUV420 frames via V4L2
+### Working (Windows)
+- USB device enumeration: camera found at bus 3 device 4 (WinUSB-bound)
+- Register access: reg 0x10 poll, mode set (0x08), stream-on (0x0B) all verified
+- Isochronous streaming: 4 URBs (2 data EP 0x82 x384 bytes, 2 status EP 0x81 x1 byte)
+  - Root-cause fix (2026-11-22): libusb never invokes transfer callbacks on
+    its own worker threads; yc76_start_stream() now starts a dedicated event
+    thread that pumps libusb_handle_events_timeout_completed() in a loop.
+    Without it no callback ever fired and no frames reached the callback.
+- hw_test.exe (tests/): PASS - 58 frames @ ~11.6 FPS (mode 3, 160x120b),
+  16 frames @ ~3.2 FPS (mode 10, 320x240), clean stream stop (no timeout)
+- All CLI commands work: list, info; DirectShow DLL smoke test passes 12/12
 
-### Blocked
-- yc76ctl `info` command fails with ret=-4 (LIBUSB_ERROR_NO_DEVICE)
-  - Workaround: direct libusb test programs work fine
-  - Issue: yc76_init_device() does not read reg 0x10 successfully despite
-    identical code working in standalone test programs
-  - Possible cause: gspca kernel driver reloading and reclaiming the device
-    between yc76_find_device() and yc76_init_device()
-  - Needed: strace analysis of the exact failure path
+### Blocked / Known issues
+- WinUSB isochronous streaming remains unstable long-term (libusb issue #909;
+  async reads also stop after ~300-400 resubmits; packet resubmission corrupts
+  stream data). The dedicated event thread pumps callbacks correctly, but
+  Errors remain a watch item; libusbk/libusb0.sys would give more stable
+  full-speed isoc and requires driver installation (needs user approval).
+- yc76_stop_stream(): stop is bounded at 1500 ms; a timeout path leaves
+  transfers allocated (same policy as before) to avoid use-after-free.
+- libusb upgraded 1.0.22 -> 1.0.30 (WinUSB isoc submits return success;
+  1.0.26+ fixed WinUSB isoc support).
 
-### Phase 1-5: User-Mode Application
-- ✓ Code compiles on Linux ARM64
-- ✓ USB sniffer reads all registers correctly
-- ◻ yc76ctl info command (debugging ret=-4 issue)
-- ◻ Video streaming test
-- ◻ Video display (SDL2)
-
-### Phase 6: DirectShow Source Filter
-- ◻ Code skeleton created
-- ◻ Needs Windows SDK + Visual Studio to build
-- ◻ USB integration not yet implemented
+### Historical (2026-06-25)
+See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),
+ctinfo/enumeration on Linux ARM64.
 
 ## Build Status
 
 | Target        | Status | Notes |
 |---------------|--------|-------|
 | Linux ARM64   | ✓ OK   | gcc src/*.c -lusb-1.0 -o build/yc76ctl |
-| Windows x64   | ◻ TODO | Needs MinGW cross-compiler or Visual Studio |
-| DirectShow DLL| ◻ TODO | Needs Visual Studio + WDK |
+| Windows x64   | ✓ OK   | MSBuild yc76filter.sln /p:Configuration=Release (VS BuildTools) |
+| DirectShow DLL| ✓ OK   | builds; smoke test 12/12 PASS (tests/smoke_test.exe) |
+| Hardware stream| ✓ OK  | hw_test.exe: 58 frames @ ~11.6 FPS, 16 frames @ ~3.2 FPS |
 
 ## How to Build
 
@@ -96,6 +96,21 @@ gcc -Wall -Wextra -O2 -g \
     -L/home/hermes/.local/lib -lusb-1.0 \
     -o build/yc76ctl
 ```
+
+### Windows x64 (DirectShow DLL)
+```batch
+cd dshow
+"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" yc76filter.sln /p:Configuration=Release /p:Platform=x64 /m
+```
+Produces `dshow\build\Release\yc76filter.dll` (plus `libusb-1.0.dll`).
+
+### Smoke test (DLL loads + COM registration path)
+Compile tests/smoke_dll.cpp with cl.exe (VS BuildTools x64 env):
+```batch
+cl.exe /EHsc /nologo /MD /O2 smoke_dll.cpp /link /SUBSYSTEM:CONSOLE /OUT:smoke_test.exe
+```
+Then run: `smoke_test.exe ..\dshow\build\Release\yc76filter.dll`
+Expected: all checks PASS (LoadLibrary, DllGetClassObject, CreateInstance, AddRef/Release, DllCanUnloadNow). Exit code 0.
 
 ### Test
 ```bash
@@ -112,7 +127,7 @@ EP0 Control (Register R/W):
   Write: bmRequestType=0x40 bRequest=0x02 wValue=val wIndex=reg
 
 EP 0x81 Isochronous IN: 1 byte/packet (status: frame sync, button, drop)
-EP 0x82 Isochronous IN: 384 bytes/packet (video YUV420 planar data)
+EP 0x82 Isochronous IN: 384 bytes/packet (KONICA420: 256 Y + 64 U + 64 V per 16x16 block)
 ```
 
 ### Register Map (VERIFIED via USB sniffer)
@@ -128,11 +143,15 @@ EP 0x82 Isochronous IN: 384 bytes/packet (video YUV420 planar data)
 0x10 Boot Status   : 0x03 = READY
 ```
 
-### Video Format (VERIFIED)
-- YUV420 Planar: Y plane + U plane + V plane
+### Video Format (VERIFIED 2026-11-23, see docs/format.md)
+- KONICA420: NOT planar! Block-interleaved: each 384-byte packet =
+  one 16x16 macroblock = 256 Y + 64 U + 64 V (matches libv4l's
+  v4lconvert_konica_yuv420_to_yuv420)
+- Decode: de-interleave per block into Y/U/V planes
+  (src/yc76_video.c: yc76_yuv420p_to_planes / yc76_yuv420p_to_yv12)
 - NO per-frame header in USB data
-- Frame size: width × height × 3/2 (e.g. 320×240×1.5 = 115,200 bytes)
-- ~10 USB microframes per video frame (USB Full Speed, 384 bytes/packet)
+- Frame size: width × height × 3/2 = (width×height/256) × 384 bytes
+  (e.g. 320×240: 300 blocks × 384 = 115,200 bytes; 160×136: 85 × 384 = 32,640)
 - Expected FPS: 10-30
 
 ### Startup Sequence (VERIFIED)

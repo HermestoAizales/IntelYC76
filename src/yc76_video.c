@@ -15,9 +15,14 @@
  * ======================================================================== */
 
 /**
- * Convert raw YUV420 frame to separate YUV planes.
+ * Convert a KONICA420 frame to separate YUV planes.
  *
- * Input: frame_data (pure YUV420 planar, NO header)
+ * KONICA420 is NOT planar. Each 384-byte isochronous packet carries one
+ * 16x16 macroblock, laid out as 256 Y + 64 U + 64 V (see libv4l's
+ * v4lconvert_konica_yuv420_to_yuv420). The frame is the concatenation of
+ * those packets, so it must be de-interleaved block by block.
+ *
+ * Input:  frame_data (KONICA420 block-interleaved, NO header)
  * Output: y_dst, u_dst, v_dst (pre-allocated planes)
  *
  * Returns: 0 on success, -1 on error
@@ -28,7 +33,9 @@ int yc76_yuv420p_to_planes(
     uint16_t width, uint16_t height)
 {
     const uint8_t *src;
+    uint8_t *yd, *ud, *vd;
     uint32_t y_size, uv_size;
+    uint32_t no_blocks, i;
 
     if (!frame_data || !y_dst || !u_dst || !v_dst)
         return -1;
@@ -39,25 +46,42 @@ int yc76_yuv420p_to_planes(
     if (frame_len < y_size + 2 * uv_size)
         return -1;
 
+    /* The Y area must consist of whole 16x16 macroblocks */
+    if (y_size % 256 != 0)
+        return -1;
+
+    no_blocks = y_size / 256;
     src = frame_data;
+    yd = y_dst;
+    ud = u_dst;
+    vd = v_dst;
 
-    /* Copy Y plane */
-    memcpy(y_dst, src, y_size);
-    src += y_size;
+    for (i = 0; i < no_blocks; i++) {
+        /* 256 Y pixels of the macroblock */
+        memcpy(yd, src, 256);
+        src += 256;
+        yd  += 256;
 
-    /* Copy U plane */
-    memcpy(u_dst, src, uv_size);
-    src += uv_size;
+        /* 64 U pixels (8x8) */
+        memcpy(ud, src, 64);
+        src += 64;
+        ud  += 64;
 
-    /* Copy V plane */
-    memcpy(v_dst, src, uv_size);
+        /* 64 V pixels (8x8) */
+        memcpy(vd, src, 64);
+        src += 64;
+        vd  += 64;
+    }
 
     return 0;
 }
 
 /**
- * Convert raw YUV420 to interleaved YV12 (for DirectShow/SDL)
- * YV12 = Y plane + V plane + U plane (V before U, unlike YUV420P which is Y + U + V)
+ * Convert a KONICA420 frame to YV12 (for DirectShow/SDL).
+ *
+ * De-interleaves the block layout (256 Y + 64 U + 64 V per 16x16 block)
+ * into planar YV12 = Y plane + V plane + U plane (V before U, unlike
+ * YUV420P which is Y + U + V).
  */
 int yc76_yuv420p_to_yv12(
     const uint8_t *frame_data, size_t frame_len,
@@ -66,31 +90,42 @@ int yc76_yuv420p_to_yv12(
     const uint8_t *src;
     uint8_t *y_dst, *v_dst, *u_dst;
     uint32_t y_size, uv_size;
+    uint32_t no_blocks, i;
 
     if (!frame_data || !dst)
         return -1;
 
-    src = frame_data;
     y_size = (uint32_t)width * height;
     uv_size = (uint32_t)(width / 2) * (height / 2);
 
     if (frame_len < y_size + 2 * uv_size)
         return -1;
 
+    if (y_size % 256 != 0)
+        return -1;
+
+    no_blocks = y_size / 256;
+    src   = frame_data;
     y_dst = dst;
-    v_dst = dst + y_size;
+    v_dst = dst + y_size;       /* YV12: V plane first */
     u_dst = dst + y_size + uv_size;
 
-    /* Y plane */
-    memcpy(y_dst, src, y_size);
-    src += y_size;
+    for (i = 0; i < no_blocks; i++) {
+        /* 256 Y pixels of the macroblock */
+        memcpy(y_dst, src, 256);
+        src += 256;
+        y_dst += 256;
 
-    /* U → V plane (swap for YV12) */
-    memcpy(v_dst, src, uv_size);
-    src += uv_size;
+        /* 64 U pixels → V plane (swap for YV12) */
+        memcpy(v_dst, src, 64);
+        src += 64;
+        v_dst += 64;
 
-    /* V → U plane (swap for YV12) */
-    memcpy(u_dst, src, uv_size);
+        /* 64 V pixels → U plane (swap for YV12) */
+        memcpy(u_dst, src, 64);
+        src += 64;
+        u_dst += 64;
+    }
 
     return 0;
 }
@@ -208,10 +243,8 @@ int yc76_save_rgb24_bmp(const uint8_t *rgb, uint16_t width, uint16_t height,
     header[14] = 40; /* DIB header size */
     header[18] = width & 0xFF;
     header[19] = (width >> 8) & 0xFF;
-    header[20] = (width >> 16) & 0xFF;
     header[22] = height & 0xFF;
     header[23] = (height >> 8) & 0xFF;
-    header[24] = (height >> 16) & 0xFF;
     header[26] = 1;  /* color planes */
     header[28] = 24; /* bits per pixel */
 
