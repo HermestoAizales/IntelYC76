@@ -764,10 +764,13 @@ Yc76Pin::Yc76Pin(HRESULT *phr, CSource *pFilter) :
         RegCloseKey(hKey);
     }
 
-    /* The configured format is this filter's contract (2026-12-10):
-       SetFormat/SetMode/SelectFormat only apply requests matching it
-       and GetStreamCaps lists it first. Change it via the registry
-       above, never via caller requests. */
+    /* Policy v2 (2026-12-10, OBS black-video fix): the configured
+       RESOLUTION is this filter's contract - caller requests at
+       another resolution are answered S_OK but not applied. The pixel
+       format within the configured resolution is NEGOTIABLE (SetFormat
+       / ipin SetMediaType / SelectFormat apply it). GetStreamCaps
+       still lists the configured format first; change the defaults
+       via the registry above. */
     m_cfgResIndex = resIndex;
     m_cfgFmtIndex = fmtIndex;
 
@@ -811,31 +814,38 @@ STDMETHODIMP Yc76Pin::SetFormat(AM_MEDIA_TYPE *pmt)
     Yc76Log("streamconfig SetFormat %dx%d fps=%d fmt=%d",
             width, height, fps, formatIndex);
 
-    /* 2026-12-10 POLICY (live trace pid 39588): the 2026 quartz
-       enumerates via GetStreamCaps and COMMITS EVERY enumerated type
-       through SetFormat, keeping the LAST commit - the sweep ran
-       160x136 YUY2 -> 160x136 YV12 -> 176x144 YV12 -> 320x240 YV12
-       and left the pin on mode 11 @ 3 fps (VLC), while MPC-BE simply
-       takes enumeration index 0. The configured format (registry /
-       compiled default) is this filter's contract, like a fixed
-       webcam driver: a request that does not match it is answered
-       with S_OK but NOT applied. S_OK (not an error) keeps the
-       caller's all-S_OK sweep flow intact; GetMediaType/GetFormat
-       always tell the truth (the configured format), and the
-       resolution stays registry-only (HKCU\Software\YC76Webcam
-       Resolution / Format). */
+    /* 2026-12-10 POLICY v2 (OBS black-video fix; live traces pids
+       39588/40616/41700 + libdshowcapture master source): the
+       RESOLUTION is this filter's contract, like a fixed webcam
+       driver - a request at another resolution is answered with S_OK
+       but NOT applied (S_OK keeps the 2026 quartz sweep flow intact:
+       it commits every enumerated type through SetFormat and keeps
+       the LAST commit; MPC-BE simply takes enumeration index 0).
+       The PIXEL FORMAT within the configured resolution, however, is
+       NEGOTIABLE: OBS/libdshowcapture scores planar formats above
+       packed ones (GetFormatRating: I420/NV12/YV12 group = 0, YVYU/
+       YUY2/UYVY group = 5), so it picks 160x136 YV12 from our
+       enumeration, commits it HERE, then locks its CapturePin to
+       expectedSubType = YV12 (device.cpp SetupVideoCapture). An
+       IGNORED answer left the pin emitting YUY2 and ConnectDirect
+       died with VFW_E_NO_ACCEPTABLE_TYPES / VFW_E_CANNOT_CONNECT -
+       black video in OBS. A format change at the configured
+       resolution is therefore APPLIED, with the TABLE fps (the
+       caller's AvgTimePerFrame is advisory; sample timing must match
+       the isoc ceiling). m_cfgFmtIndex remains the registry contract
+       (enumeration index 0), never rewritten by caller requests. */
     yc76_resolution_t cfgRes = YC76_RESOLUTIONS[m_cfgResIndex];
-    if (width != (INT)cfgRes.width || height != (INT)cfgRes.height ||
-        formatIndex != m_cfgFmtIndex) {
-        Yc76Log("streamconfig SetFormat -> IGNORED (configured %dx%d fmt=%d; "
-                "change HKCU\\Software\\YC76Webcam Resolution/Format)",
-                cfgRes.width, cfgRes.height, m_cfgFmtIndex);
+    if (width != (INT)cfgRes.width || height != (INT)cfgRes.height) {
+        Yc76Log("streamconfig SetFormat -> IGNORED (configured %dx%d; "
+                "change HKCU\\Software\\YC76Webcam Resolution)",
+                cfgRes.width, cfgRes.height);
         return S_OK;
     }
-    /* Match: apply with the TABLE fps - the caller's
-       AvgTimePerFrame is advisory, sample timing must match the
-       isoc ceiling. */
-    ApplyFormat(cfgRes.width, cfgRes.height, cfgRes.fps, m_cfgFmtIndex);
+    Yc76Log("streamconfig SetFormat -> ApplyFormat %dx%d fps=%d fmt=%d "
+            "(requested fmt=%d, configured fmt=%d)",
+            cfgRes.width, cfgRes.height, cfgRes.fps, formatIndex,
+            m_cfgFmtIndex);
+    ApplyFormat(cfgRes.width, cfgRes.height, cfgRes.fps, formatIndex);
 
     return S_OK;
 }
@@ -1242,16 +1252,19 @@ STDMETHODIMP Yc76Pin::SetMode(IPin *pPin, long Mode)
     UNREFERENCED_PARAMETER(pPin);
 
     Yc76Log("videocontrol SetMode %d", (int)Mode);
-    /* Policy (2026-12-10): resolution is registry-only; requests
+    /* Policy v2 (2026-12-10): resolution is registry-only; requests
        that do not match the configured resolution are acknowledged
-       with S_OK but not applied (same contract as SetFormat). */
+       with S_OK but not applied (same contract as SetFormat). A
+       SetMode at the configured resolution keeps the CURRENT pixel
+       format (m_formatIndex) - a format negotiated through SetFormat
+       must not be reset by a resolution no-op. */
     if ((int)Mode != m_cfgResIndex) {
         Yc76Log("videocontrol SetMode -> IGNORED (configured res=%d)",
                 m_cfgResIndex);
         return S_OK;
     }
     yc76_resolution_t res = YC76_RESOLUTIONS[(int)Mode];
-    ApplyFormat(res.width, res.height, res.fps, m_cfgFmtIndex);
+    ApplyFormat(res.width, res.height, res.fps, m_formatIndex);
 
     return S_OK;
 }
@@ -1461,12 +1474,14 @@ HRESULT Yc76Pin::SelectFormat(int resIndex, int fmtIndex)
     if (fmtIndex < 0 || fmtIndex >= YC76_NUM_FORMATS) return E_INVALIDARG;
 
     Yc76Log("pin SelectFormat res=%d fmt=%d", resIndex, fmtIndex);
-    /* Policy (2026-12-10): registry-only; non-matching requests are
-       acknowledged with S_OK but not applied (same contract as
-       SetFormat). */
-    if (resIndex != m_cfgResIndex || fmtIndex != m_cfgFmtIndex) {
-        Yc76Log("pin SelectFormat -> IGNORED (configured res=%d fmt=%d)",
-                m_cfgResIndex, m_cfgFmtIndex);
+    /* Policy v2 (2026-12-10): the resolution is registry-only; a
+       request at another resolution is acknowledged with S_OK but
+       not applied. The pixel format within the configured resolution
+       is negotiable (same rule as streamconfig SetFormat - OBS
+       reaches this path through iamvideodevice SetCaptureFormat). */
+    if (resIndex != m_cfgResIndex) {
+        Yc76Log("pin SelectFormat -> IGNORED (configured res=%d)",
+                m_cfgResIndex);
         return S_OK;
     }
     yc76_resolution_t res = YC76_RESOLUTIONS[resIndex];
@@ -1947,27 +1962,29 @@ HRESULT Yc76Pin::SetMediaType(const CMediaType *pmt)
 
     if (width <= 0 || height <= 0) return E_INVALIDARG;
 
-    /* Policy (2026-12-10, live trace pid 39588): CheckMediaType already
-       vetoes proposals that do not match the current (configured) mode,
-       so a well-behaved graph never reaches this point with a mismatch -
-       but the 2026 quartz sweep ended on ipin SetMediaType 320x240 YV12
-       and this pin applied it, overriding the SetFormat policy. Same
-       contract as SetFormat/SetMode/SelectFormat: a request that does
-       not match the configured format (registry HKCU\Software\YC76Webcam
-       Resolution / Format) is acknowledged with S_OK but NOT applied. */
+    /* Policy v2 (2026-12-10, live traces pids 39588/40616): the
+       RESOLUTION is the contract - a proposal at another resolution is
+       acknowledged with S_OK but NOT applied (the 2026 quartz sweep
+       once ended on ipin SetMediaType 320x240 YV12 and this pin
+       applied it, overriding the SetFormat policy). The PIXEL FORMAT
+       within the configured resolution is negotiable, same rule as
+       streamconfig SetFormat: OBS/libdshowcapture negotiates YV12
+       160x136 and this pin must be able to emit it, or ConnectDirect
+       fails with VFW_E_NO_ACCEPTABLE_TYPES (black video). */
     yc76_resolution_t cfgRes = YC76_RESOLUTIONS[m_cfgResIndex];
-    if (width != (INT)cfgRes.width || height != (INT)cfgRes.height ||
-        formatIndex != m_cfgFmtIndex) {
-        Yc76Log("ipin SetMediaType -> IGNORED (configured %dx%d fmt=%d; "
-                "change HKCU\\Software\\YC76Webcam Resolution/Format)",
-                cfgRes.width, cfgRes.height, m_cfgFmtIndex);
+    if (width != (INT)cfgRes.width || height != (INT)cfgRes.height) {
+        Yc76Log("ipin SetMediaType -> IGNORED (configured %dx%d; "
+                "change HKCU\\Software\\YC76Webcam Resolution)",
+                cfgRes.width, cfgRes.height);
         return S_OK;
     }
-    /* Match: apply with the TABLE fps - the caller's AvgTimePerFrame is
+    /* Apply with the TABLE fps - the caller's AvgTimePerFrame is
        advisory, sample timing must match the isoc ceiling. */
-    Yc76Log("ipin SetMediaType -> ApplyFormat %dx%d fps=%d fmt=%d",
-            cfgRes.width, cfgRes.height, cfgRes.fps, m_cfgFmtIndex);
-    ApplyFormat(cfgRes.width, cfgRes.height, cfgRes.fps, m_cfgFmtIndex);
+    Yc76Log("ipin SetMediaType -> ApplyFormat %dx%d fps=%d fmt=%d "
+            "(requested fmt=%d, configured fmt=%d)",
+            cfgRes.width, cfgRes.height, cfgRes.fps, formatIndex,
+            m_cfgFmtIndex);
+    ApplyFormat(cfgRes.width, cfgRes.height, cfgRes.fps, formatIndex);
 
     return S_OK;
 }

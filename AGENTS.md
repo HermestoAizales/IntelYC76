@@ -139,7 +139,9 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
 - NOTE: rebuilding yc76filter.dll needs MPC-BE closed - Windows locks the
   loaded image (LNK1104). The registered DLL on disk lags the source until
   the player is restarted once with it closed.
-- Negotiation policy (2026-12-10, VLC-320x240@3fps fix): the full
+- Negotiation policy v1 (2026-12-10, VLC-320x240@3fps fix; format
+  half SUPERSEDED by policy v2 below - the resolution-is-the-contract
+  half stands): the full
   negotiation logging (commit 4054f19) + the VLC session trace (pid
   39588) proved the root cause: the 2026 quartz enumerates via
   GetStreamCaps, commits the enumerated types through SetFormat IN
@@ -164,6 +166,47 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   - Build green (only known warnings), smoke_test 0 failures,
     default still 160x136 YUY2 (sz=43520). Awaiting user VLC
     re-test; the new trace logs every IGNORED decision.
+- Negotiation policy v2 (2026-12-10, OBS black-video fix): OBS showed
+  a black image while VLC/MPC-BE worked. Root-cause chain (OBS log
+  2026-12-10 21-43-43 + libdshowcapture master source + yc76.log
+  traces pids 40616/41700): libdshowcapture's ClosestVideoMTCallback
+  scores planar formats ABOVE packed ones (GetFormatRating: I420/
+  NV12/YV12 group = 0, YVYU/YUY2/UYVY group = 5), so OBS' default
+  config (useDefaultConfig -> internalFormat = Any) picks 160x136
+  YV12 from our enumeration, commits it via IAMStreamConfig::SetFormat
+  (device.cpp:337) and then locks its CapturePin to
+  expectedSubType = YV12 (device.cpp:363). Policy v1 answered
+  S_OK-but-IGNORED (configured = YUY2); libdshowcapture trusted the
+  S_OK and never re-read the type, ConnectDirect offered our YUY2 pin
+  -> CapturePin::IsValidMediaType rejected the subtype (capture-
+  filter.cpp:328) -> VFW_E_NO_ACCEPTABLE_TYPES (0x80040207) /
+  VFW_E_CANNOT_CONNECT (0x80040217) -> Run never happened -> no OTC
+  -> black video. OBS' error text "owner SID on a per-user
+  subscription doesn't exist" is a bogus FormatMessage collision
+  (EVENT_E_INVALID_PER_USER_SID) - red herring. The bare-type
+  CheckMediaType probes seen only in OBS sessions (maj=Video,
+  sub/formattype/cbFmt=0) come from CapturePin::connectedMediaType
+  (capture-filter.cpp:38); rejecting them is NOT fatal - Quartz keeps
+  offering the pin's real type. Fix - policy v2 "the RESOLUTION is
+  the contract, the FORMAT is negotiable within it": streamconfig
+  SetFormat / ipin SetMediaType / pin SelectFormat (also reached via
+  iamvideodevice SetCaptureFormat) now APPLY a format change when the
+  requested resolution equals the configured one (table fps; caller
+  AvgTimePerFrame stays advisory); resolution mismatches remain
+  S_OK+IGNORED. videocontrol SetMode keeps the CURRENT format
+  (m_formatIndex) on a same-resolution no-op so a negotiated format
+  is not reset. m_cfgResIndex/m_cfgFmtIndex stay the immutable
+  registry contract (EnumEntry rotation index 0). Effect: OBS gets
+  its YV12 160x136 applied -> CapturePin matches -> connect + OTC +
+  frames. VLC's sweep now ends on 160x136 YV12 (last applied commit
+  at the configured resolution) instead of YUY2 - same image content
+  (plane order only, converter audited); MPC-BE unchanged (index 0 =
+  configured YUY2). Built STAGED (OBS pid 41700 held the registered
+  DLL, LNK1104): build green (only known warnings), smoke_test 0
+  failures, default media type still YUY2 160x136 (sz=43520).
+  Staged DLL: %TEMP%\opencode\yc76-stage\ - copy to
+  dshow\build\Release\ once OBS is closed, then re-test OBS + VLC
+  regression.
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),
