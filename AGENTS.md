@@ -139,9 +139,10 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
 - NOTE: rebuilding yc76filter.dll needs MPC-BE closed - Windows locks the
   loaded image (LNK1104). The registered DLL on disk lags the source until
   the player is restarted once with it closed.
-- Negotiation policy v1 (2026-12-10, VLC-320x240@3fps fix; format
-  half SUPERSEDED by policy v2 below - the resolution-is-the-contract
-  half stands): the full
+- Negotiation policy v1 (2026-12-10, VLC-320x240@3fps fix; both halves
+  since SUPERSEDED - the format half by policy v2, the resolution-
+  is-the-contract half by policy v3 below - the logging/trace
+  findings stand): the full
   negotiation logging (commit 4054f19) + the VLC session trace (pid
   39588) proved the root cause: the 2026 quartz enumerates via
   GetStreamCaps, commits the enumerated types through SetFormat IN
@@ -208,7 +209,9 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   dshow\build\Release\ once OBS is closed, then re-test OBS + VLC
   regression.
 - Option C - enumeration limited to the configured resolution
-  (2026-12-10, OBS resolution-dropdown trap, user decision): the
+  (2026-12-10, OBS resolution-dropdown trap, user decision; the
+  enumeration half is SUPERSEDED by Policy v3 below - the trap
+  analysis stands): the
   policy-v2 fix made 160x136 work in OBS, but the black-video trap
   at OTHER resolutions remained: libdshowcapture builds OBS'
   resolution dropdown from our GetStreamCaps enumeration, so
@@ -243,8 +246,56 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   0 failures. Deployed to the registered path
   dshow\build\Release\yc76filter.dll (236544 B, 22:53). Awaiting
   user OBS re-test (dropdown: only 160x136) + VLC/MPC-BE
-  regression.
-- Policy-v2 regression test (tests/smoke_policy.cpp, 2026-12-10):
+  regression. User re-test passed 2026-12-10 23:0x ("es wird nun
+  nur noch 160x136 angeboten") - trap gone - but asked for the
+  other resolutions to come back: Policy v3 below.
+- Policy v3 - dynamic resolutions (2026-12-10, user request:
+  176x144 / 320x240 wieder verfügbar machen, OHNE die
+  Schwarzbild-Falle). Key insight that makes this safe: the
+  hardware mode register (0x08) is written ONLY at stream start
+  (OnThreadCreate step 3 derives it from the current software
+  state via FindModeForFormat), so a resolution change while the
+  stream is STOPPED is a pure software update - no register
+  write, no isoc race (off->write->on requirement untouched).
+  Changes:
+  - EnumEntry / GetStreamCaps enumerate the FULL table again
+    (3 res x 2 formats = 6, both faces); order: index 0 =
+    configured (MPC-BE takes index 0), LAST index = configured
+    resolution / other format (the 2026 quartz sweep commits
+    every enumerated type IN ORDER and keeps the LAST commit -
+    VLC therefore still lands on the fast default, not
+    320x240@3fps), middle slots = the other resolutions in
+    table order, both formats each.
+  - SetFormat / videocontrol SetMode / pin SelectFormat / ipin
+    SetMediaType APPLY a table resolution change now, like a
+    regular webcam driver - with two safety rails: unknown
+    resolution -> S_OK+IGNORED (sweep-safe), resolution change
+    WHILE the stream runs (m_bUsbStarted) -> S_OK+IGNORED
+    (hardware safety; OBS/libdshowcapture runs SetupVideoCapture
+    before Run, so its SetFormat arrives stopped). Format-only
+    changes stay applicable at any time (pure software
+    conversion, policy v2's OBS path unchanged). Table fps
+    applies; caller AvgTimePerFrame stays advisory.
+    m_cfgResIndex/m_cfgFmtIndex remain the registry contract =
+    the two enumeration anchors, never rewritten by callers.
+  - Effect: OBS' dropdown offers 160x136 / 176x144 / 320x240
+    again, every entry deliverable -> no trap entry left.
+    Known 320x240 tradeoffs stay (user's own finding): 3 fps
+    isoc ceiling + sensor-side CCD smear / orange chroma
+    fringing; 176x144 = mode 5 @ ~10 fps, edge-corr 0.62
+    (structurally ok). SetMode keeps the CURRENT pixel format
+    on a resolution switch (a negotiated format is not reset).
+  - Built IN PLACE (no player held the DLL): build green (only
+    known warnings), smoke_policy 24/24 PASS (P3 flipped: table
+    resolution change APPLIED; new P3b: unknown 640x480 ->
+    S_OK+IGNORED, state unchanged via SameType; P5: 6 entries,
+    index 0 = configured, last = configured/other format, every
+    entry a table resolution, index 6 -> E_INVALIDARG),
+    smoke_test 0 failures. Deployed to the registered path
+    dshow\build\Release\yc76filter.dll (236544 B, 22:59).
+    Awaiting user re-test: OBS (dropdown = 3 resolutions,
+    switching works) + VLC/MPC-BE regression.
+- Policy-v3 regression test (tests/smoke_policy.cpp, 2026-12-10):
   COM-level gate without camera/OBS/graph. Builds against the project's
   ds99.h (/I..\dshow) with locally defined media GUIDs (reduced SDK has
   no strmiids.h; the DLL's IID_IAMStreamConfig resolves to C6E13340,
@@ -252,12 +303,16 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   VIDEOINFOHEADER copy from um\amvideo.h. Checks: basics (exports,
   DllGetClassObject, CreateInstance, EnumPins, pin QI C6E13340),
   P1 GetFormat reference, P2 SetFormat(other format, same res) MUST be
-  APPLIED (the OBS path), P3 SetFormat(other resolution) stays S_OK +
-  IGNORED (before/after SameType compare - state-independent, so it
-  passes on v1 too), P4 reference restored, P5 (updated for option C)
-  2 x VIDEO_STREAM_CONFIG_CAPS - only the configured resolution is
-  enumerated - + index 0 = configured + index 1 = same resolution /
-  other format + index 2 -> E_INVALIDARG (no trap resolution listed).
+  APPLIED (the OBS path), P3 (policy v3) SetFormat(other TABLE
+  resolution) is APPLIED (dynamic switch; the stream is not running,
+  so the hardware mode - written only at stream start - picks up the
+  new shape), P3b SetFormat(unknown 640x480) stays S_OK + IGNORED
+  (before/after SameType compare - state-independent), P4 reference
+  resolution+format restored, P5 (policy v3) 6 x VIDEO_STREAM_CONFIG_
+  CAPS - the FULL table is enumerated - + index 0 = configured
+  reference + last index = configured resolution / other format (the
+  sweep lands on the default) + every entry carries a table
+  resolution + index count -> E_INVALIDARG.
   Build: cl /EHsc /MD /O2 /W3
   /I..\dshow smoke_policy.cpp /link ole32.lib /OUT:smoke_policy.exe;
   run: smoke_policy.exe [dll-path]. Verified 2026-12-10: staged v2 DLL

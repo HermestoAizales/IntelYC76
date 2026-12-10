@@ -1,9 +1,12 @@
 /**
- * smoke_policy.cpp - Negotiation-policy v2 regression test for yc76filter.dll
+ * smoke_policy.cpp - Negotiation-policy v3 regression test for yc76filter.dll
  *
- * Verifies the OBS black-video fix at the COM level (no camera, no OBS,
- * no graph): policy v2 = "the RESOLUTION is the contract, the FORMAT is
- * negotiable within it".
+ * Verifies the negotiation policy at the COM level (no camera, no OBS,
+ * no graph): policy v3 = "any TABLE resolution is switchable through
+ * SetFormat (dynamic, webcam-driver style; supersedes v2's resolution
+ * contract), the FORMAT is negotiable within it, and the enumeration
+ * parks the configured resolution at index 0 AND last so sweep-style
+ * callers (2026 quartz / VLC) land on the fast default".
  *
  *   basics   DLL exports, DllGetClassObject, CreateInstance, IBaseFilter,
  *            EnumPins, output pin QI to the stream-config face.
@@ -20,19 +23,23 @@
  *            CapturePin to expectedSubType=YV12. Policy v1 answered
  *            S_OK-but-IGNORED -> ConnectDirect died with
  *            VFW_E_NO_ACCEPTABLE_TYPES (black video in OBS, 2026-12-10).
- *   P3       SetFormat(DIFFERENT resolution) -> S_OK but IGNORED: the
- *            resolution stays registry-only; GetFormat is unchanged.
+ *   P3       SetFormat(DIFFERENT TABLE resolution) -> S_OK AND APPLIED
+ *            (policy v3 dynamic switch; the stream is not running in
+ *            this test, so the hardware mode - written only at stream
+ *            start - picks up the new shape). P3b: SetFormat(UNKNOWN
+ *            resolution) stays S_OK + IGNORED (sweep-safe), GetFormat
+ *            unchanged.
  *   P4       SetFormat(reference resolution, reference format) -> applied:
  *            the pin switches back (idempotence).
- *   P5       GetNumberOfCapabilities -> 2 entries of sizeof(VIDEO_STREAM_
- *            CONFIG_CAPS) - ONLY the configured resolution (option C,
- *            OBS black-video fix: the player's resolution dropdown is
- *            built from this enumeration, so a registry-only resolution
- *            can no longer be selected -> no S_OK-but-IGNORED trap ->
- *            no black video). GetStreamCaps(0) == the configured
- *            reference (index 0 = configured format), GetStreamCaps(1)
- *            == same resolution / other format, GetStreamCaps(2) ->
- *            E_INVALIDARG.
+ *   P5       GetNumberOfCapabilities -> 6 entries of sizeof(VIDEO_
+ *            STREAM_CONFIG_CAPS) - the FULL table again (policy v3:
+ *            resolution changes are applied, so every dropdown entry
+ *            is deliverable -> no S_OK-but-IGNORED trap left). Order:
+ *            index 0 = configured reference, LAST index = configured
+ *            resolution / other format (the quartz sweep keeps the
+ *            last commit), middle slots = the other resolutions;
+ *            every entry carries a table resolution; GetStreamCaps(6)
+ *            -> E_INVALIDARG.
  *
  * Header/GUID notes (reduced 26100 SDK on this machine):
  *   - There is NO strmiids.h; the project's dshow\ds99.h replaces the
@@ -282,7 +289,11 @@ int wmain(int argc, wchar_t **argv)
                 CoTaskMemFree(other.pbFormat);   /* 'other' itself is on the stack */
             }
 
-            /* P3: resolution change stays IGNORED (registry-only contract) */
+            /* P3: policy v3 - a resolution change at a TABLE
+               resolution is APPLIED (dynamic switch, webcam-driver
+               style). The stream is not running in this test, so the
+               hardware mode - written only at stream start from the
+               current software state - picks up the new shape. */
             int altW = 0, altH = 0;
             for (int i = 0; i < CAND_N; i++) {
                 if (CAND_W[i] != refW || CAND_H[i] != refH) {
@@ -291,18 +302,32 @@ int wmain(int argc, wchar_t **argv)
             }
             AM_MEDIA_TYPE alt = { 0 };
             if (altW && SUCCEEDED(MakeVideoType(&alt, altW, altH, refYv12))) {
-                AM_MEDIA_TYPE *before = NULL;
-                hr = pSC->GetFormat(&before);
-                CHECK(SUCCEEDED(hr) && before, "P3 pre-state readable");
                 hr = pSC->SetFormat(&alt);
-                CHECK(hr == S_OK, "P3 SetFormat(other resolution) -> S_OK (sweep-safe)");
+                CHECK(hr == S_OK, "P3 SetFormat(other table resolution) -> S_OK");
                 AM_MEDIA_TYPE *got = NULL;
                 hr = pSC->GetFormat(&got);
-                CHECK(SUCCEEDED(hr) && got && SameType(before, got),
-                      "P3 resolution change IGNORED (contract intact)");
+                CHECK(SUCCEEDED(hr) && got && CheckType(got, altW, altH, refYv12),
+                      "P3 resolution change APPLIED (policy v3 - dynamic switch)");
                 FreeSmokeType(got);
-                FreeSmokeType(before);
                 CoTaskMemFree(alt.pbFormat);     /* 'alt' itself is on the stack */
+
+                /* P3b: an UNKNOWN resolution (not in the table) stays
+                   sweep-safe: S_OK but IGNORED, state unchanged. */
+                AM_MEDIA_TYPE *preUnk = NULL;
+                hr = pSC->GetFormat(&preUnk);
+                CHECK(SUCCEEDED(hr) && preUnk, "P3b pre-state readable");
+                AM_MEDIA_TYPE unk = { 0 };
+                if (SUCCEEDED(MakeVideoType(&unk, 640, 480, refYv12))) {
+                    hr = pSC->SetFormat(&unk);
+                    CHECK(hr == S_OK, "P3b SetFormat(unknown 640x480) -> S_OK (sweep-safe)");
+                    AM_MEDIA_TYPE *got2 = NULL;
+                    hr = pSC->GetFormat(&got2);
+                    CHECK(SUCCEEDED(hr) && got2 && SameType(preUnk, got2),
+                          "P3b unknown resolution IGNORED (state unchanged)");
+                    FreeSmokeType(got2);
+                    CoTaskMemFree(unk.pbFormat);
+                }
+                FreeSmokeType(preUnk);
             }
 
             /* P4: switch back to the reference format */
@@ -313,45 +338,63 @@ int wmain(int argc, wchar_t **argv)
                 AM_MEDIA_TYPE *got = NULL;
                 hr = pSC->GetFormat(&got);
                 CHECK(SUCCEEDED(hr) && got && CheckType(got, refW, refH, refYv12),
-                      "P4 reference format restored");
+                      "P4 reference resolution+format restored");
                 FreeSmokeType(got);
                 CoTaskMemFree(back.pbFormat);    /* 'back' itself is on the stack */
             }
 
-            /* P5: enumeration - option C: ONLY the configured
-               resolution is listed. Count == YC76_NUM_FORMATS (2):
-               index 0 = configured format, index 1 = the other format
-               (same resolution); index 2 is out of range. This is the
-               OBS black-video fix - the resolution dropdown is built
-               from this enumeration, so a non-configured (registry-
-               only) resolution can no longer be selected -> no
-               S_OK-but-IGNORED trap -> no black video. */
+            /* P5: enumeration - policy v3: the FULL table (3 res x 2
+               formats = 6 entries) is listed again; resolution
+               changes are APPLIED now, so every dropdown entry is
+               deliverable (the S_OK-but-IGNORED trap is gone). Order:
+               index 0 = configured reference (MPC-BE takes index 0),
+               LAST index = configured resolution / other format (the
+               2026 quartz sweep keeps the LAST commit -> VLC stays on
+               the fast default), middle slots = the other
+               resolutions. Index count -> E_INVALIDARG. */
             int count = 0, size = 0;
             hr = pSC->GetNumberOfCapabilities(&count, &size);
-            CHECK(SUCCEEDED(hr) && count == 2 &&
+            CHECK(SUCCEEDED(hr) && count == CAND_N * 2 &&
                   size == (int)sizeof(VIDEO_STREAM_CONFIG_CAPS),
-                  "P5 GetNumberOfCapabilities -> 2 x VIDEO_STREAM_CONFIG_CAPS (configured resolution only)");
+                  "P5 GetNumberOfCapabilities -> 6 x VIDEO_STREAM_CONFIG_CAPS (full table)");
             if (SUCCEEDED(hr) && count > 0 && size >= (int)sizeof(VIDEO_STREAM_CONFIG_CAPS)) {
                 BYTE scc[sizeof(VIDEO_STREAM_CONFIG_CAPS)];
                 AM_MEDIA_TYPE *cap0 = NULL;
                 hr = pSC->GetStreamCaps(0, &cap0, scc);
                 CHECK(SUCCEEDED(hr) && cap0 && CheckType(cap0, refW, refH, refYv12),
-                      "P5 GetStreamCaps(0) == configured reference (index 0 = configured format)");
+                      "P5 GetStreamCaps(0) == configured reference (index 0 = configured)");
                 FreeSmokeType(cap0);
 
-                if (count > 1) {
-                    AM_MEDIA_TYPE *cap1 = NULL;
-                    hr = pSC->GetStreamCaps(1, &cap1, scc);
-                    CHECK(SUCCEEDED(hr) && cap1 && CheckType(cap1, refW, refH, !refYv12),
-                          "P5 GetStreamCaps(1) == same resolution, other format");
-                    FreeSmokeType(cap1);
-                }
+                AM_MEDIA_TYPE *capLast = NULL;
+                hr = pSC->GetStreamCaps(count - 1, &capLast, scc);
+                CHECK(SUCCEEDED(hr) && capLast && CheckType(capLast, refW, refH, !refYv12),
+                      "P5 last index == configured resolution / other format (sweep lands on default)");
+                FreeSmokeType(capLast);
 
-                AM_MEDIA_TYPE *cap2 = NULL;
-                hr = pSC->GetStreamCaps(2, &cap2, scc);
+                /* Every entry must carry a table resolution. */
+                bool allKnown = true;
+                for (int i = 0; i < count; i++) {
+                    AM_MEDIA_TYPE *cap = NULL;
+                    hr = pSC->GetStreamCaps(i, &cap, scc);
+                    bool known = SUCCEEDED(hr) && cap && cap->pbFormat;
+                    if (known) {
+                        const VIDEOINFOHEADER *pvi = (const VIDEOINFOHEADER *)cap->pbFormat;
+                        int w = pvi->bmiHeader.biWidth;
+                        int h = abs(pvi->bmiHeader.biHeight);
+                        known = false;
+                        for (int c = 0; c < CAND_N; c++)
+                            if (CAND_W[c] == w && CAND_H[c] == h) { known = true; break; }
+                    }
+                    if (!known) allKnown = false;
+                    if (cap) FreeSmokeType(cap);
+                }
+                CHECK(allKnown, "P5 every enumerated entry carries a table resolution");
+
+                AM_MEDIA_TYPE *capX = NULL;
+                hr = pSC->GetStreamCaps(count, &capX, scc);
                 CHECK(hr == E_INVALIDARG,
-                      "P5 GetStreamCaps(2) -> E_INVALIDARG (no trap resolution listed)");
-                if (cap2) FreeSmokeType(cap2);
+                      "P5 GetStreamCaps(count) -> E_INVALIDARG");
+                if (capX) FreeSmokeType(capX);
             }
         }
 
