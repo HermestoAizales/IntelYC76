@@ -160,6 +160,10 @@ void   STDAPICALLTYPE CoTaskMemFree(LPVOID);
 void STDAPICALLTYPE GetLocalTime(SYSTEMTIME *);
 unsigned long STDAPICALLTYPE GetCurrentProcessId(void);
 unsigned long STDAPICALLTYPE GetCurrentThreadId(void);
+/* Sleep: kernel32 (MSVC default lib; the link line names only
+ * ole32.lib but kernel32 is implicit) - takes NO loader lock, so
+ * the DllMain-time Log() retry backoff below stays legal. */
+void STDAPICALLTYPE Sleep(DWORD);
 HANDLE STDAPICALLTYPE CreateFileW(const wchar_t *, DWORD, DWORD,
                                   LPVOID, DWORD, DWORD, HANDLE);
 int STDAPICALLTYPE WriteFile(HANDLE, const void *, DWORD, DWORD *, LPVOID);
@@ -348,11 +352,22 @@ static void Log(const char *fmt, ...)
     if (n < 0)
         return;
 
-    HANDLE h = CreateFileW(
-        L"C:\\Users\\hesa\\AppData\\Local\\Temp\\opencode\\fgproxy.log",
-        FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    /* Retry the open: a tailing viewer or AV scan can hold the file
+     * for milliseconds (2026-12-10 hanghunt lost ~5 of 6 log lines to
+     * exactly this). 3 attempts, short kernel32-Sleep backoff - Sleep
+     * takes no loader lock, so this stays DllMain-safe. */
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int attempt;
+    for (attempt = 0; attempt < 3; attempt++) {
+        h = CreateFileW(
+            L"C:\\Users\\hesa\\AppData\\Local\\Temp\\opencode\\fgproxy.log",
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE)
+            break;
+        Sleep(attempt == 0 ? 5 : 15);
+    }
     if (h == INVALID_HANDLE_VALUE)
         return; /* still blind on this line, but rare */
     DWORD written = 0;
@@ -509,10 +524,19 @@ static void F26_Type2002to1999(const FGMT2002 *src, AM_MEDIA_TYPE *dst)
     dst->pbFormat          = src->pbFormat;
 }
 
-/* Fallback media type: 320x240 YUY2 - exactly what the YC76 filter
- * emits in its default 320x240 mode (Yc76Filter.cpp InitMediaType).
- * Used when the client's filter does not expose its media types via
- * the 2002-ABI GetMediaTypes. malloc-owned (this file's convention). */
+/* Fallback media type: 160x136 YUY2 @ 15 fps - the YC76 filter's PIN
+ * DEFAULT mode (Yc76Filter.h YC76_RESOLUTIONS[0]: 160x136@15; frame
+ * 160*136*2 = 43520 bytes; AvgTimePerFrame = 10000000/15 = 666666).
+ * The OLD fallback (320x240 @ ~30 fps) was the root cause of the
+ * 0x8004022A open failures: Yc76Pin::CheckMediaType vetoes a FULLY
+ * specified type whose dimensions differ from the pin's current mode
+ * (Yc76Filter.cpp L1593-1598), and the pin runs 160x136 by default -
+ * so every pre-negotiated full proposal died on the SOURCE side and
+ * only the bare re-proposal rung rescued the connection. A bare
+ * fallback would dodge the veto but leaves 2002-era receivers (which
+ * require a format block) without a usable first proposal. Used only
+ * when the partner filter exposes no media types via the 2002-ABI
+ * GetMediaTypes. malloc-owned (this file's convention). */
 static int F26_BuildFallbackYuy2(AM_MEDIA_TYPE *mt)
 {
     FGVih *vih;
@@ -521,7 +545,7 @@ static int F26_BuildFallbackYuy2(AM_MEDIA_TYPE *mt)
     mt->mediatype = GUID_MEDIASUBTYPE_YUY2;
     mt->bFixedSizeSamples = 1;
     mt->bVariableSize = 0;
-    mt->lSampleSize = 320 * 240 * 2;
+    mt->lSampleSize = 160 * 136 * 2;
     mt->formattype = GUID_FORMAT_VideoInfo;
     mt->cbFormat = sizeof(FGVih);
     mt->pbFormat = malloc(sizeof(FGVih));
@@ -530,13 +554,13 @@ static int F26_BuildFallbackYuy2(AM_MEDIA_TYPE *mt)
     vih = (FGVih *)mt->pbFormat;
     memset(vih, 0, sizeof(*vih));
     vih->biSize = 40;
-    vih->biWidth = 320;
-    vih->biHeight = 240;
+    vih->biWidth = 160;
+    vih->biHeight = 136;
     vih->biPlanes = 1;
     vih->biBitCount = 16;
     vih->biCompression = 0x32595559; /* 'YUY2' */
-    vih->biSizeImage = 320 * 240 * 2;
-    vih->AvgTimePerFrame = 333333;   /* ~30 fps */
+    vih->biSizeImage = 160 * 136 * 2;
+    vih->AvgTimePerFrame = 666666;   /* 10000000/15 = ~15 fps */
     return 1;
 }
 
@@ -1311,6 +1335,69 @@ static void F26_ReleaseLedger(ProxyState *st)
         }
 }
 
+/* Guarded deep clone of an ENUMERATED (possibly foreign-heap) media
+ * type: a partner filter's IEnumMediaTypes may hand out structs whose
+ * pbFormat points into another apartment's memory. A fault must not
+ * kill the host - it yields "not clonable" instead. dst is zeroed up
+ * front, so a failed clone never leaves a foreign pointer behind for
+ * the caller's F26_FreeOwnType path to trip over. (A fault DURING the
+ * inner memcpy can leak the freshly malloc'd block - acceptable: that
+ * path already means "we just survived an AV".) */
+static int F26_CloneTypeGuarded(const AM_MEDIA_TYPE *src, AM_MEDIA_TYPE *dst)
+{
+    memset(dst, 0, sizeof(*dst));
+    __try {
+        return F26_CloneType(src, dst);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+/* Guarded diagnostic dump of a proposed media type: era GUIDs + the
+ * format-block geometry. pmt->pbFormat may be a SHARED client buffer
+ * (F26_Type2002to1999 does not copy it - foreign apartment possible),
+ * so every read goes through SEH. The geometry is interpreted as
+ * FGVih (the legacy layout Yc76Filter fills); a modern-layout client
+ * block prints as garbage - which is itself diagnostic, because the
+ * 1999 pin would misread it the same way. */
+static void LogPropType(const char *tag, const AM_MEDIA_TYPE *mt)
+{
+    if (!mt) {
+        Log("%s: <NULL type>\n", tag);
+        return;
+    }
+    __try {
+        if (!mt->pbFormat || mt->cbFormat == 0) {
+            Log("%s: maj=%08lX sub=%08lX fmt=%08lX BARE cbFmt=%lu sz=%lu\n",
+                tag,
+                (unsigned long)mt->majortype.Data1,
+                (unsigned long)mt->mediatype.Data1,
+                (unsigned long)mt->formattype.Data1,
+                (unsigned long)mt->cbFormat,
+                (unsigned long)mt->lSampleSize);
+            return;
+        }
+        {
+            const FGVih *vih = (const FGVih *)mt->pbFormat;
+            Log("%s: maj=%08lX sub=%08lX fmt=%08lX cbFmt=%lu sz=%lu "
+                "vih{w=%ld h=%ld bits=%u comp=%08lX img=%lu tpf=%lld}\n",
+                tag,
+                (unsigned long)mt->majortype.Data1,
+                (unsigned long)mt->mediatype.Data1,
+                (unsigned long)mt->formattype.Data1,
+                (unsigned long)mt->cbFormat,
+                (unsigned long)mt->lSampleSize,
+                (long)vih->biWidth, (long)vih->biHeight,
+                (unsigned)vih->biBitCount,
+                (unsigned long)vih->biCompression,
+                (unsigned long)vih->biSizeImage,
+                (long long)vih->AvgTimePerFrame);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("%s: <type/pbFormat UNREADABLE - foreign apartment?>\n", tag);
+    }
+}
+
 /* Commit (Run) / decommit (Stop) the allocators of the recorded
  * 2002-face connections.
  *
@@ -1834,6 +1921,8 @@ public:
         AM_MEDIA_TYPE built;
         AM_MEDIA_TYPE client1999;
         int haveBuilt = 0;
+        int usedFallback = 0;   /* pmt built by F26_BuildFallbackYuy2 */
+        int enumWasFull = 0;    /* pre-negotiated enum type had a block */
         const AM_MEDIA_TYPE *pmt = NULL;
 
         if (mt) {
@@ -1853,50 +1942,122 @@ public:
         }
         if (!pmt && st) {
             int i;
-            /* 1) the partner filter's own first media type: 2002-ABI
-             *    IBaseFilter::GetMediaTypes (enum-style, slot 8). */
+            /* 1) The partner filter that owns pin 'a' (Fix 1a - source
+             *    enumeration, self-updating): walk the ledger; for each
+             *    filter enumerate ALL of its pins (GetPin 0.. until it
+             *    fails - 'a' need NOT be pin 0; the old GetPin(0)-only
+             *    compare missed every filter whose matching pin sat at
+             *    index > 0) and enumerate the owner's media types
+             *    (capped at 8) instead of only the first. The pbFormat
+             *    requirement is DROPPED: the 1999 CEnumMediaTypes hands
+             *    out FORMAT-LESS types (pbFormat NULL - amfilter.cpp
+             *    L1399), so the old code skipped every one of them and
+             *    fell through to the stale static fallback. Enumeration
+             *    runs at connect time, so it tracks the source's
+             *    CURRENT mode - a 320x240 proposal can no longer go
+             *    stale against a 160x136 pin. Preference: a FULLY
+             *    specified type first (2002-era receivers require the
+             *    format block, and a dimension-correct full type also
+             *    passes the source's CheckMediaType), else the first
+             *    BARE type (what the ladder's bare rung would have
+             *    proposed anyway - proposing it first saves a round). */
+            AM_MEDIA_TYPE *enumBare = NULL; /* borrowed CoTaskMem ptr */
             for (i = 0; i < st->f26n && !haveBuilt; i++) {
-                IPin *p = NULL;
+                int pinIdx;
+                int ownerPin = -1;
                 /* Ledger filter pointers are raw client objects -
-                 * SEH-guard the 2002-ABI calls (foreign apartment). */
-                HRESULT hgp = E_FAIL;
-                FG26_SEH(hgp, (st->f26[i].f->GetPin(0, &p)), E_FAIL);
-                if (hgp != S_OK)
-                    continue;
-                if (p != a) {
-                    p->Release();
-                    continue;
+                 * SEH-guard the 2002-ABI calls AND the pin Release
+                 * (foreign apartment). */
+                for (pinIdx = 0; pinIdx < 16; pinIdx++) {
+                    IPin *p = NULL;
+                    HRESULT hgp = E_FAIL;
+                    FG26_SEH(hgp, (st->f26[i].f->GetPin(pinIdx, &p)), E_FAIL);
+                    if (hgp != S_OK || !p)
+                        break;      /* no (more) pins on this filter */
+                    if (p == a)
+                        ownerPin = pinIdx;
+                    {
+                        HRESULT hgr = E_FAIL;
+                        FG26_SEH(hgr, (p->Release()), E_FAIL);
+                        (void)hgr;
+                    }
+                    if (ownerPin >= 0)
+                        break;      /* found it - ref already dropped */
                 }
-                p->Release();
+                if (ownerPin < 0)
+                    continue;
+                Log("2002 self-contained: pre-negotiation: pin a=%p is "
+                    "pin %d of ledger filter %d '%ls'\n",
+                    (void *)a, ownerPin, i, st->f26[i].name);
                 {
                     IEnumMediaTypes2002 *pEnum = NULL;
                     HRESULT hgm = E_FAIL;
                     FG26_SEH(hgm,
                         (st->f26[i].f->GetMediaTypes(&pEnum)), E_FAIL);
                     if (SUCCEEDED(hgm) && pEnum) {
-                        /* Next hands back a CoTaskMemAlloc'd type
-                         * pointer (see the stub's comment). */
-                        AM_MEDIA_TYPE *t = NULL;
-                        ULONG got = 0;
-                        if (S_OK == pEnum->Next(1, &t, &got) &&
-                            t && t->pbFormat &&
-                            F26_CloneType(t, &built))
-                            haveBuilt = 1;
-                        if (t)
-                            F26_FreeEnumType(t);
-                        pEnum->Release();
+                        /* Next hands back CoTaskMemAlloc'd type POINTERS
+                         * (array-of-pointers ABI, see IEnumMediaTypes2002).
+                         * Walk up to 8 types; a FULL one is cloned into
+                         * our own storage and wins immediately; the first
+                         * BARE one is kept as the fallback choice. */
+                        ULONG k;
+                        for (k = 0; k < 8 && !haveBuilt; k++) {
+                            AM_MEDIA_TYPE *t = NULL;
+                            ULONG got = 0;
+                            HRESULT hgn = E_FAIL;
+                            FG26_SEH(hgn, (pEnum->Next(1, &t, &got)), E_FAIL);
+                            if (hgn != S_OK || !t)
+                                break;  /* S_FALSE = end; fault = stop */
+                            if (t->pbFormat && t->cbFormat > 0) {
+                                if (F26_CloneTypeGuarded(t, &built)) {
+                                    haveBuilt = 1;
+                                    enumWasFull = 1;
+                                }
+                                F26_FreeEnumType(t);
+                                break;  /* full type wins - stop here */
+                            }
+                            if (!enumBare)
+                                enumBare = t;   /* keep; freed below */
+                            else
+                                F26_FreeEnumType(t);
+                        }
+                        {
+                            HRESULT hgr = E_FAIL;
+                            FG26_SEH(hgr, (pEnum->Release()), E_FAIL);
+                            (void)hgr;
+                        }
+                        if (!haveBuilt && enumBare) {
+                            if (F26_CloneTypeGuarded(enumBare, &built))
+                                haveBuilt = 1;  /* enumWasFull stays 0 */
+                            F26_FreeEnumType(enumBare);
+                            enumBare = NULL;
+                        }
+                    } else {
+                        Log("2002 self-contained: pre-negotiation: "
+                            "GetMediaTypes on filter %d -> 0x%08X\n",
+                            i, (unsigned)hgm);
                     }
                 }
             }
-            /* 2) fallback: the YC76's native 320x240 YUY2 type. */
-            if (!haveBuilt && F26_BuildFallbackYuy2(&built))
+            /* 2) fallback: the YC76 pin-default 160x136 YUY2 type. */
+            if (!haveBuilt && F26_BuildFallbackYuy2(&built)) {
                 haveBuilt = 1;
+                usedFallback = 1;
+            }
             if (haveBuilt)
                 pmt = &built;
         }
-        Log("2002 self-contained: ConnectDirect a=%p b=%p mt=%p%s\n",
+        /* Suffix fix (was "(pre-negotiated)" for ANY built type, which
+         * lied for client proposals and hid the fallback): name the
+         * actual source of pmt. */
+        Log("2002 self-contained: ConnectDirect a=%p b=%p mt=%p %s\n",
             (void *)a, (void *)b, (const void *)pmt,
-            (pmt && pmt != mt) ? " (pre-negotiated)" : "");
+            mt ? "[client]"
+               : (usedFallback ? "[pre-negotiated:fallback]"
+               : (haveBuilt ? (enumWasFull ? "[pre-negotiated:enum-full]"
+                                           : "[pre-negotiated:enum-bare]")
+                            : "[none]")));
+        LogPropType("rung1", pmt);
         /* a/b are RAW client pins - SEH-guard the Connect (and the
          * whole re-proposal ladder below): unreadable pins yield a
          * failure HRESULT instead of a host-killing AV. */
@@ -1926,8 +2087,16 @@ public:
          * types (Yc76Pin::CheckMediaType/SetMediaType). */
         if (F26_IsTypeReject(hr)) {
             AM_MEDIA_TYPE v;
-            if (F26_CloneType(pmt, &v)) {
-                /* rung 2: same WM type, format block stripped */
+            /* Guarded clone: pmt may be the TRANSLATED CLIENT type whose
+             * pbFormat is a shared foreign buffer (F26_Type2002to1999
+             * does not copy it) - an unguarded memcpy could fault. */
+            if (F26_CloneTypeGuarded(pmt, &v)) {
+                /* rung 2 (Fix 1b - bare FIRST among the retries): same
+                 * era GUIDs, format block stripped. Empirically the bare
+                 * WM type survives the most endpoints: the YC76 source
+                 * accepts it (CheckMediaType keeps the current mode) and
+                 * the 1996-era lenient receivers reject ANY format block,
+                 * so bare is re-proposed before the classic variants. */
                 if (pmt->cbFormat > 0) {
                     AM_MEDIA_TYPE bare = v;
                     bare.pbFormat = NULL;
@@ -1935,6 +2104,7 @@ public:
                     Log("2002 self-contained: ConnectDirect 0x%08X, "
                         "re-proposing bare (no format block)\n",
                         (unsigned)hr);
+                    LogPropType("rung2-bare", &bare);
                     FG26_SEH(hr, (a->Connect(b, &bare)), E_POINTER);
                 }
                 /* rung 3: classic GUIDs, format block kept */
@@ -1942,6 +2112,7 @@ public:
                     Log("2002 self-contained: ConnectDirect 0x%08X, "
                         "re-proposing classic-variant GUIDs\n",
                         (unsigned)hr);
+                    LogPropType("rung3-classic", &v);
                     FG26_SEH(hr, (a->Connect(b, &v)), E_POINTER);
                     /* rung 4: classic GUIDs, bare */
                     if (F26_IsTypeReject(hr) && v.cbFormat > 0) {
@@ -1950,6 +2121,7 @@ public:
                         Log("2002 self-contained: ConnectDirect 0x%08X, "
                             "re-proposing classic bare\n",
                             (unsigned)hr);
+                        LogPropType("rung4-classic-bare", &v);
                         FG26_SEH(hr, (a->Connect(b, &v)), E_POINTER);
                     }
                 }
@@ -1976,6 +2148,8 @@ public:
                 }
             }
         }
+        Log("2002 self-contained: ConnectDirect a=%p b=%p -> 0x%08X\n",
+            (void *)a, (void *)b, (unsigned)hr);
         return hr;
     }
     HRESULT F26_Reconnect(IPin *p)
