@@ -224,13 +224,19 @@ static void yc76_deliver_frame(yc76_dev_t *dev, uint8_t frame_num)
         return;
     }
 
-    if (g_frame_cb) {
-        if (yc76_debug_enabled()) {
-            fprintf(stderr, "[dbg %5lu ms] FRAME delivered len=%zu frame#=%u\n",
-                    yc76_now_ms(), g_frame.used, frame_num);
+    {
+        /* Local copies: Teardown() may NULL the globals concurrently;
+         * check-then-call on the globals themselves could deref NULL. */
+        yc76_frame_cb cb = g_frame_cb;
+        void *cb_data = g_frame_cb_data;
+        if (cb) {
+            if (yc76_debug_enabled()) {
+                fprintf(stderr, "[dbg %5lu ms] FRAME delivered len=%zu frame#=%u\n",
+                        yc76_now_ms(), g_frame.used, frame_num);
+            }
+            cb(g_frame.buf, g_frame.used, frame_num, cb_data);
+            dev->frames_received++;
         }
-        g_frame_cb(g_frame.buf, g_frame.used, frame_num, g_frame_cb_data);
-        dev->frames_received++;
     }
 }
 
@@ -408,6 +414,12 @@ static void LIBUSB_CALL isoc_callback(struct libusb_transfer *transfer)
         if (st_tr) {
             /* Status already completed for this window: assemble now. */
             g_pending_status[k] = NULL;
+            /* This data URB also LEAVES the parked state - clear its slot
+             * too. Otherwise the next status completion reads a stale
+             * (in-flight) pointer here and resubmits it ->
+             * LIBUSB_ERROR_BUSY, which kills dev->streaming and the whole
+             * stream (dec-2026 pairing regression). */
+            g_pending_data[k] = NULL;
             if (yc76_debug_enabled())
                 fprintf(stderr, "[dbg %5lu ms] ASMB-D d=%p s=%p\n",
                         yc76_now_ms(), (void *)transfer, (void *)st_tr);
@@ -460,6 +472,10 @@ static void LIBUSB_CALL isoc_callback(struct libusb_transfer *transfer)
             yc76_assemble_pair(dev, data_tr, transfer);
             yc76_resubmit_urb(dev, data_tr);
             yc76_resubmit_urb(dev, transfer);
+            /* Mirror of the data path: this status URB LEAVES the parked
+             * state - clear its slot, or the next data completion reads a
+             * stale in-flight pointer and resubmits it -> BUSY. */
+            g_pending_status[k] = NULL;
         }
         /* else: wait for the paired data URB to complete */
     }
@@ -599,6 +615,13 @@ int yc76_start_stream(yc76_dev_t *dev)
         }
     }
 
+    /* Arm the streaming flag BEFORE the first submit: the event thread is
+     * already pumping, and a URB can complete (its callback fire) while the
+     * submit loop is still running. With streaming==0 such a callback takes
+     * the stop-phase path and silently drops the URB WITHOUT resubmitting -
+     * killing its pair window permanently. */
+    dev->streaming = 1;
+
     /* Submit all URBs. Keep the stop counter armed with exactly the number
      * of in-flight URBs so teardown waits for exactly the callbacks that
      * will actually happen. */
@@ -622,7 +645,6 @@ int yc76_start_stream(yc76_dev_t *dev)
         (void)submitted;
     }
 
-    dev->streaming = 1;
     printf("Stream started with %d URBs\n", YC76_NUM_URBS);
     return YC76_OK;
 

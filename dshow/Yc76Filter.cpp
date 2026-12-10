@@ -899,8 +899,13 @@ STDMETHODIMP Yc76Pin::GetNumberOfCapabilities1999(int *piCount, int *piSize,
         void *pPropertyData, ULONG PropertyDataLength,
         ULONG *pBytesReturned)
 {
-    Yc76Log("streamconfig1999 GetNumberOfCapabilities piCount=%p piSize=%p\n",
-            (void *)piCount, (void *)piSize);
+    /* Cosmetic: log the dereferenced values too - on the 1999
+     * IAMStreamConfig path these are the in/out int count & size; on
+     * the 2026 IKsPropertySet path they are PropSet GUID / data
+     * pointers, where the pointer value is the informative one. */
+    Yc76Log("streamconfig1999 GetNumberOfCapabilities piCount=%p (val=%ld) piSize=%p (val=%ld)\n",
+            (void *)piCount, piCount ? (long)*piCount : -1L,
+            (void *)piSize, piSize ? (long)*piSize : -1L);
     /* 2026 IKsPropertySet::Get(REFGUID, ULONG Id, ...): R8 = Id.
        2026 quartz FindPin asks for the pin category here:
        Get(PinAttributes, KSPROPERTY_PIN_CATEGORY = 0), then
