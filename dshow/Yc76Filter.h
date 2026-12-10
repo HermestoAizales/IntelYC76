@@ -295,6 +295,13 @@ private:
     int m_height;
     int m_fps;
     int m_formatIndex;  /* YC76_FORMAT_YUY2 or YC76_FORMAT_YV12 */
+
+    /* Configured format (registry HKCU\Software\YC76Webcam or the
+       compiled default), fixed once in the ctor and never changed by
+       caller requests: negotiation converges on it (2026-12-10, see
+       the SetFormat policy comment in the .cpp). */
+    int m_cfgResIndex;
+    int m_cfgFmtIndex;
     CMediaType m_mt;
     REFERENCE_TIME m_rtFrameLength;
 
@@ -322,6 +329,9 @@ private:
     void Teardown(void);
     void ApplyFormat(int width, int height, int fps, int formatIndex);
     HRESULT FindModeForFormat(uint8_t *pModeIndex) const;
+    /* Enumeration rotation: GetStreamCaps index 0 = configured
+       format, the remaining table entries follow (2026-12-10). */
+    void EnumEntry(int iIndex, int *pResIndex, int *pFmtIndex) const;
 };
 
 /* ========================================================================

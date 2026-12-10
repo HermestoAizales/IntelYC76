@@ -139,6 +139,31 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
 - NOTE: rebuilding yc76filter.dll needs MPC-BE closed - Windows locks the
   loaded image (LNK1104). The registered DLL on disk lags the source until
   the player is restarted once with it closed.
+- Negotiation policy (2026-12-10, VLC-320x240@3fps fix): the full
+  negotiation logging (commit 4054f19) + the VLC session trace (pid
+  39588) proved the root cause: the 2026 quartz enumerates via
+  GetStreamCaps, commits the enumerated types through SetFormat IN
+  ORDER and keeps the LAST commit (VLC sweep: 160x136 YUY2 ->
+  160x136 YV12 -> 176x144 YV12 -> 320x240 YV12 -> pin ended on
+  mode 11 @ 3 fps), while MPC-BE simply takes index 0. The filter
+  now treats the CONFIGURED format (registry HKCU\Software\YC76Webcam
+  Resolution/Format, else compiled default) as a fixed contract,
+  like a regular webcam driver:
+  - GetStreamCaps enumeration ROTATION (both faces): index 0 =
+    configured format, rest follows in table order (identity with
+    the default cfg - players see the same order as before).
+  - SetFormat / videocontrol SetMode / pin SelectFormat /
+    iamvideodevice SetCaptureFormat / ipin SetMediaType: requests
+    not matching the configured format are acknowledged with S_OK
+    but NOT applied (logged "-> IGNORED"); S_OK keeps the caller's
+    all-S_OK sweep flow intact. Matching requests apply with the
+    TABLE fps (caller AvgTimePerFrame is advisory).
+  - GetMediaType/GetFormat/CheckMediaType unchanged: they already
+    mirror the current mode, which the policy now pins to the
+    configured format. Resolution stays registry-only.
+  - Build green (only known warnings), smoke_test 0 failures,
+    default still 160x136 YUY2 (sz=43520). Awaiting user VLC
+    re-test; the new trace logs every IGNORED decision.
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),

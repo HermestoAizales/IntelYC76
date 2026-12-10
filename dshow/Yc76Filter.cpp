@@ -649,6 +649,31 @@ void Yc76Pin::ApplyFormat(int width, int height, int fps, int formatIndex)
     InitMediaType();
 }
 
+/* 2026-12-10: GetStreamCaps enumeration rotation. Index 0 is the
+   configured format; the remaining entries follow in table order.
+   Rationale (live traces 21:30/21:32, pids 39588/37076): the 2026
+   quartz commits enumerated types through SetFormat in order and
+   keeps the LAST commit (VLC's sweep committed 160x136 YUY2,
+   160x136 YV12, 176x144 YV12, 320x240 YV12 and ended on mode 11
+   @ 3 fps), while MPC-BE simply takes index 0. Listing the
+   configured format first makes both callers converge on it. With
+   the default configuration (cfgIdx 0) the rotation is the identity
+   - the enumeration order players already see does not change. */
+void Yc76Pin::EnumEntry(int iIndex, int *pResIndex, int *pFmtIndex) const
+{
+    const int total = YC76_NUM_RESOLUTIONS * YC76_NUM_FORMATS;
+    if (!pResIndex || !pFmtIndex) return;
+    if (iIndex < 0 || iIndex >= total) {
+        *pResIndex = -1;
+        *pFmtIndex = -1;
+        return;
+    }
+    const int cfgIdx = m_cfgResIndex * YC76_NUM_FORMATS + m_cfgFmtIndex;
+    const int tableIdx = (cfgIdx + iIndex) % total;
+    *pResIndex = tableIdx / YC76_NUM_FORMATS;
+    *pFmtIndex = tableIdx % YC76_NUM_FORMATS;
+}
+
 void Yc76Pin::Teardown(void)
 {
     Yc76Log("Teardown enter usb_started=%d", (int)m_bUsbStarted);
@@ -695,6 +720,8 @@ Yc76Pin::Yc76Pin(HRESULT *phr, CSource *pFilter) :
     m_height(YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].height),
     m_fps(YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].fps),
     m_formatIndex(YC76_FORMAT_YUY2),
+    m_cfgResIndex(YC76_DEFAULT_RES_INDEX),
+    m_cfgFmtIndex(YC76_FORMAT_YUY2),
     m_mt(),
     m_rtFrameLength(YC76_TICKS_PER_SEC /
                       YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].fps),
@@ -737,6 +764,13 @@ Yc76Pin::Yc76Pin(HRESULT *phr, CSource *pFilter) :
         RegCloseKey(hKey);
     }
 
+    /* The configured format is this filter's contract (2026-12-10):
+       SetFormat/SetMode/SelectFormat only apply requests matching it
+       and GetStreamCaps lists it first. Change it via the registry
+       above, never via caller requests. */
+    m_cfgResIndex = resIndex;
+    m_cfgFmtIndex = fmtIndex;
+
     ApplyFormat(YC76_RESOLUTIONS[resIndex].width,
                 YC76_RESOLUTIONS[resIndex].height,
                 YC76_RESOLUTIONS[resIndex].fps, fmtIndex);
@@ -777,7 +811,31 @@ STDMETHODIMP Yc76Pin::SetFormat(AM_MEDIA_TYPE *pmt)
     Yc76Log("streamconfig SetFormat %dx%d fps=%d fmt=%d",
             width, height, fps, formatIndex);
 
-    ApplyFormat(width, height, fps, formatIndex);
+    /* 2026-12-10 POLICY (live trace pid 39588): the 2026 quartz
+       enumerates via GetStreamCaps and COMMITS EVERY enumerated type
+       through SetFormat, keeping the LAST commit - the sweep ran
+       160x136 YUY2 -> 160x136 YV12 -> 176x144 YV12 -> 320x240 YV12
+       and left the pin on mode 11 @ 3 fps (VLC), while MPC-BE simply
+       takes enumeration index 0. The configured format (registry /
+       compiled default) is this filter's contract, like a fixed
+       webcam driver: a request that does not match it is answered
+       with S_OK but NOT applied. S_OK (not an error) keeps the
+       caller's all-S_OK sweep flow intact; GetMediaType/GetFormat
+       always tell the truth (the configured format), and the
+       resolution stays registry-only (HKCU\Software\YC76Webcam
+       Resolution / Format). */
+    yc76_resolution_t cfgRes = YC76_RESOLUTIONS[m_cfgResIndex];
+    if (width != (INT)cfgRes.width || height != (INT)cfgRes.height ||
+        formatIndex != m_cfgFmtIndex) {
+        Yc76Log("streamconfig SetFormat -> IGNORED (configured %dx%d fmt=%d; "
+                "change HKCU\\Software\\YC76Webcam Resolution/Format)",
+                cfgRes.width, cfgRes.height, m_cfgFmtIndex);
+        return S_OK;
+    }
+    /* Match: apply with the TABLE fps - the caller's
+       AvgTimePerFrame is advisory, sample timing must match the
+       isoc ceiling. */
+    ApplyFormat(cfgRes.width, cfgRes.height, cfgRes.fps, m_cfgFmtIndex);
 
     return S_OK;
 }
@@ -808,8 +866,8 @@ STDMETHODIMP Yc76Pin::GetStreamCaps(int iIndex, AM_MEDIA_TYPE **ppmt, BYTE *pSCC
 
     if (!ppmt) return E_POINTER;
 
-    resIndex = iIndex / YC76_NUM_FORMATS;
-    fmtIndex = iIndex % YC76_NUM_FORMATS;
+    /* Rotation (2026-12-10): configured format first - see EnumEntry. */
+    EnumEntry(iIndex, &resIndex, &fmtIndex);
 
     if (resIndex < 0 || resIndex >= (int)YC76_NUM_RESOLUTIONS) return E_INVALIDARG;
 
@@ -1101,8 +1159,9 @@ STDMETHODIMP Yc76Pin::GetStreamCaps1999(LONGLONG iIndex, AM_MEDIA_TYPE **ppmt, B
     /* Classic GetStreamCaps. */
     if (!ppmt) return E_POINTER;
 
-    int resIndex = (int)(iIndex / YC76_NUM_FORMATS);
-    int fmtIndex = (int)(iIndex % YC76_NUM_FORMATS);
+    /* Rotation (2026-12-10): configured format first - see EnumEntry. */
+    int resIndex, fmtIndex;
+    EnumEntry((int)iIndex, &resIndex, &fmtIndex);
 
     if (resIndex < 0 || resIndex >= (int)YC76_NUM_RESOLUTIONS) return E_INVALIDARG;
 
@@ -1183,8 +1242,16 @@ STDMETHODIMP Yc76Pin::SetMode(IPin *pPin, long Mode)
     UNREFERENCED_PARAMETER(pPin);
 
     Yc76Log("videocontrol SetMode %d", (int)Mode);
+    /* Policy (2026-12-10): resolution is registry-only; requests
+       that do not match the configured resolution are acknowledged
+       with S_OK but not applied (same contract as SetFormat). */
+    if ((int)Mode != m_cfgResIndex) {
+        Yc76Log("videocontrol SetMode -> IGNORED (configured res=%d)",
+                m_cfgResIndex);
+        return S_OK;
+    }
     yc76_resolution_t res = YC76_RESOLUTIONS[(int)Mode];
-    ApplyFormat(res.width, res.height, res.fps, m_formatIndex);
+    ApplyFormat(res.width, res.height, res.fps, m_cfgFmtIndex);
 
     return S_OK;
 }
@@ -1394,6 +1461,14 @@ HRESULT Yc76Pin::SelectFormat(int resIndex, int fmtIndex)
     if (fmtIndex < 0 || fmtIndex >= YC76_NUM_FORMATS) return E_INVALIDARG;
 
     Yc76Log("pin SelectFormat res=%d fmt=%d", resIndex, fmtIndex);
+    /* Policy (2026-12-10): registry-only; non-matching requests are
+       acknowledged with S_OK but not applied (same contract as
+       SetFormat). */
+    if (resIndex != m_cfgResIndex || fmtIndex != m_cfgFmtIndex) {
+        Yc76Log("pin SelectFormat -> IGNORED (configured res=%d fmt=%d)",
+                m_cfgResIndex, m_cfgFmtIndex);
+        return S_OK;
+    }
     yc76_resolution_t res = YC76_RESOLUTIONS[resIndex];
     CAutoLock lock(&m_csQueue);
     ApplyFormat(res.width, res.height, res.fps, fmtIndex);
@@ -1872,9 +1947,27 @@ HRESULT Yc76Pin::SetMediaType(const CMediaType *pmt)
 
     if (width <= 0 || height <= 0) return E_INVALIDARG;
 
+    /* Policy (2026-12-10, live trace pid 39588): CheckMediaType already
+       vetoes proposals that do not match the current (configured) mode,
+       so a well-behaved graph never reaches this point with a mismatch -
+       but the 2026 quartz sweep ended on ipin SetMediaType 320x240 YV12
+       and this pin applied it, overriding the SetFormat policy. Same
+       contract as SetFormat/SetMode/SelectFormat: a request that does
+       not match the configured format (registry HKCU\Software\YC76Webcam
+       Resolution / Format) is acknowledged with S_OK but NOT applied. */
+    yc76_resolution_t cfgRes = YC76_RESOLUTIONS[m_cfgResIndex];
+    if (width != (INT)cfgRes.width || height != (INT)cfgRes.height ||
+        formatIndex != m_cfgFmtIndex) {
+        Yc76Log("ipin SetMediaType -> IGNORED (configured %dx%d fmt=%d; "
+                "change HKCU\\Software\\YC76Webcam Resolution/Format)",
+                cfgRes.width, cfgRes.height, m_cfgFmtIndex);
+        return S_OK;
+    }
+    /* Match: apply with the TABLE fps - the caller's AvgTimePerFrame is
+       advisory, sample timing must match the isoc ceiling. */
     Yc76Log("ipin SetMediaType -> ApplyFormat %dx%d fps=%d fmt=%d",
-            width, height, fps, formatIndex);
-    ApplyFormat(width, height, fps, formatIndex);
+            cfgRes.width, cfgRes.height, cfgRes.fps, m_cfgFmtIndex);
+    ApplyFormat(cfgRes.width, cfgRes.height, cfgRes.fps, m_cfgFmtIndex);
 
     return S_OK;
 }
