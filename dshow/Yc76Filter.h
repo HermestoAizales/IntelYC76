@@ -156,15 +156,30 @@ typedef struct {
 
 /* 160 wide is delivered at its true validated size 160x136: the 160-wide
    sensor modes read out 136 rows (160x120b, 85 x 384-byte blocks). The
-   120-row variants (modes 0/1/4) are not 16x16-block aligned and decode
-   distorted. 136 rows / 115,200-byte 320x240 are the validated shapes. */
+   120-row variants (modes 0/1/4) are not block aligned and decode
+   distorted. 136 rows / 115,200-byte 320x240 are the validated shapes.
+
+   FPS values are the USB full-speed isochronous bandwidth ceiling, not
+   the sensor's nominal rate: EP 0x82 delivers one 384-byte isoc packet
+   per 1 ms frame = 384,000 B/s, and a frame costs width*height*3/2
+   bytes. 160x136 (32,640 B) caps at 11.7 fps, 176x144 (38,016 B) at
+   10.1 fps, 320x240 (115,200 B) at 3.3 fps (measured 11.5 / ~10 / 3.0).
+   Advertising the nominal sensor rate made FillBuffer's sample
+   timestamps run far faster than real time. */
 static const yc76_resolution_t YC76_RESOLUTIONS[] = {
-    { 160, 136, 15 },
-    { 176, 144, 15 },
-    { 320, 240, 10 },
+    { 160, 136, 11 },
+    { 176, 144, 10 },
+    { 320, 240, 3 },
 };
 
 #define YC76_NUM_RESOLUTIONS (sizeof(YC76_RESOLUTIONS) / sizeof(YC76_RESOLUTIONS[0]))
+
+/* Startup resolution when no registry override exists (see the Yc76Pin
+   constructor: HKCU\Software\YC76Webcam\Resolution / \Format). MPC-BE and
+   VLC expose no UI for a source filter's resolutions, so the pin's
+   compiled-in default is what the player sees; 320x240 is the
+   user-requested default (2026-12-10). */
+#define YC76_DEFAULT_RES_INDEX 2
 
 /* 100ns ticks per second */
 #define YC76_TICKS_PER_SEC   10000000L

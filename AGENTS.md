@@ -72,6 +72,27 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
 - libusb upgraded 1.0.22 -> 1.0.30 (WinUSB isoc submits return success;
   1.0.26+ fixed WinUSB isoc support).
 
+### Update 2026-12-10 (Windows x64)
+- Geometry re-validated as LINEAR for BOTH 160x136 and 320x240: on
+  back-to-back captures of the same scene, the linear decode has smooth
+  vertical coherence (mean |row diff| ~3 vs ~6-8 horizontal), while
+  16x16 / 32x8 tiling hypotheses show |row diff| 25-52 (vertical seams).
+  The vertical light streaks in renders are genuine CCD smear from bright
+  windows - present in the raw data of both modes, not a decode error.
+- Chroma order U-then-V confirmed; U/V planes coherent and temporally
+  stable (max frame-to-frame delta: Y=12, U/V=6 over 4 consecutive frames).
+- 320x240 (mode 10) streams clean: 300 x 384-byte blocks, 0 dropped,
+  0 errors, ~3.0 FPS = USB full-speed isoc ceiling (384 B per 1 ms frame
+  / 115,200 B per frame). YC76_RESOLUTIONS fps values corrected to the
+  bandwidth ceilings (11 / 10 / 3) so FillBuffer sample timestamps match
+  real time instead of running ~30-40% fast.
+- Default startup format is now 320x240 (YC76_DEFAULT_RES_INDEX) because
+  MPC-BE / VLC expose no UI for source-filter resolutions. User override:
+  HKCU\Software\YC76Webcam with Resolution (REG_DWORD: 0=160x136,
+  1=176x144, 2=320x240) and Format (REG_DWORD: 0=YUY2, 1=YV12).
+- hw_test 2026-12-10: mode 3 = 57 frames @ 11.4 FPS, mode 10 = 18 frames
+  @ 3.0 FPS, both 0 dropped / 0 errors. smoke_test: 0 failures.
+
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),
 ctinfo/enumeration on Linux ARM64.
@@ -83,7 +104,7 @@ ctinfo/enumeration on Linux ARM64.
 | Linux ARM64   | ✓ OK   | gcc src/*.c -lusb-1.0 -o build/yc76ctl |
 | Windows x64   | ✓ OK   | MSBuild yc76filter.sln /p:Configuration=Release (VS BuildTools) |
 | DirectShow DLL| ✓ OK   | builds; smoke test 12/12 PASS (tests/smoke_test.exe) |
-| Hardware stream| ✓ OK  | hw_test.exe: 58 frames @ ~11.6 FPS, 16 frames @ ~3.2 FPS |
+| Hardware stream| ✓ OK  | hw_test.exe (2026-12-10): mode 3 = 57 @ ~11.4 FPS, mode 10 = 18 @ ~3.0 FPS (USB isoc ceiling), 0 dropped / 0 errors |
 
 ## How to Build
 

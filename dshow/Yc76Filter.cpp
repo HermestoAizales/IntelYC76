@@ -691,12 +691,13 @@ void Yc76Pin::Teardown(void)
 
 Yc76Pin::Yc76Pin(HRESULT *phr, CSource *pFilter) :
     CSourceStream(NAME("YC76Pin"), phr, pFilter, YC76_PIN_NAME),
-    m_width(160),
-    m_height(136),
-    m_fps(15),
+    m_width(YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].width),
+    m_height(YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].height),
+    m_fps(YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].fps),
     m_formatIndex(YC76_FORMAT_YUY2),
     m_mt(),
-    m_rtFrameLength(YC76_TICKS_PER_SEC / 15),
+    m_rtFrameLength(YC76_TICKS_PER_SEC /
+                      YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].fps),
     m_bUsbStarted(FALSE),
     m_hFrameEvent(NULL),
     m_bNewFrame(FALSE),
@@ -708,7 +709,37 @@ Yc76Pin::Yc76Pin(HRESULT *phr, CSource *pFilter) :
     m_pVPlane(NULL)
 {
     ZeroMemory(&m_dev, sizeof(m_dev));
-    ApplyFormat(160, 136, 15, YC76_FORMAT_YUY2);
+
+    /* Startup format override (2026-12-10): MPC-BE / VLC offer no UI for
+       a source filter's resolutions, so the pin's compiled-in default is
+       what a player sees. HKCU\Software\YC76Webcam lets the user pick
+       another one without rebuilding:
+         Resolution (REG_DWORD): 0 = 160x136, 1 = 176x144, 2 = 320x240
+         Format     (REG_DWORD): 0 = YUY2, 1 = YV12
+       Missing or invalid values fall back to YC76_DEFAULT_RES_INDEX /
+       YUY2. IAMStreamConfig enumeration still offers every combination
+       for players that do expose it. */
+    int resIndex = YC76_DEFAULT_RES_INDEX;
+    int fmtIndex = YC76_FORMAT_YUY2;
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\YC76Webcam", 0,
+                      KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD val = 0, type = 0, cb = sizeof(val);
+        if (RegQueryValueExW(hKey, L"Resolution", NULL, &type,
+                             (BYTE *)&val, &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && val < (DWORD)YC76_NUM_RESOLUTIONS)
+            resIndex = (int)val;
+        cb = sizeof(val);
+        if (RegQueryValueExW(hKey, L"Format", NULL, &type,
+                             (BYTE *)&val, &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && val < (DWORD)YC76_NUM_FORMATS)
+            fmtIndex = (int)val;
+        RegCloseKey(hKey);
+    }
+
+    ApplyFormat(YC76_RESOLUTIONS[resIndex].width,
+                YC76_RESOLUTIONS[resIndex].height,
+                YC76_RESOLUTIONS[resIndex].fps, fmtIndex);
 }
 
 Yc76Pin::~Yc76Pin()

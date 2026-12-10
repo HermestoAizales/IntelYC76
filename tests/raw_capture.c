@@ -33,18 +33,35 @@ static void frame_stats(const uint8_t *d, size_t len, uint8_t fnum)
     size_t i, nblocks = len / 384;
     size_t zero_blocks = 0, zero_bytes = 0;
     long first_zero = -1;
+    /* Per-frame chunk statistics (diagnostic 2026-12-10): mean of the Y
+       chunk (bytes 0-255), the first chroma chunk (256-319) and the second
+       chroma chunk (320-383) of EVERY 384-byte packet. Frame-to-frame
+       alternation of the two chroma means would prove the camera (or our
+       assembly) swaps the U/V chunk order per frame - the symptom behind
+       "parts of the image blink red/blue" in players. */
+    unsigned long ys = 0, c1s = 0, c2s = 0;
+    size_t yn = 0, cn = 0;
     for (i = 0; i < nblocks; i++) {
         const uint8_t *b = d + i * 384;
         size_t j, z = 0;
-        for (j = 0; j < 384; j++) if (b[j] == 0) z++;
+        for (j = 0; j < 256; j++) { ys += b[j]; if (b[j] == 0) z++; }
+        for (j = 256; j < 320; j++) { c1s += b[j]; if (b[j] == 0) z++; }
+        for (j = 320; j < 384; j++) { c2s += b[j]; if (b[j] == 0) z++; }
+        /* each chroma CHUNK is 64 bytes; both chunk means share one count */
+        yn += 256; cn += 64;
         zero_bytes += z;
         if (z == 384) {
             zero_blocks++;
             if (first_zero < 0) first_zero = (long)i;
         }
     }
-    printf("frame #%u: len=%zu blocks=%zu zero_blocks=%zu first_zero=%ld zero_bytes=%zu\n",
-           fnum, len, nblocks, zero_blocks, first_zero, zero_bytes);
+    printf("frame #%u: len=%zu blocks=%zu zero_blocks=%zu first_zero=%ld zero_bytes=%zu "
+           "Ymean=%.1f C1mean=%.1f C2mean=%.1f C1-C2=%+.1f\n",
+           fnum, len, nblocks, zero_blocks, first_zero, zero_bytes,
+           yn ? (double)ys / yn : 0.0,
+           cn ? (double)c1s / cn : 0.0,
+           cn ? (double)c2s / cn : 0.0,
+           cn ? ((double)c1s - c2s) / cn : 0.0);
 }
 
 static void raw_frame_cb(const uint8_t *data, size_t len, uint8_t frame_num, void *user_data)
