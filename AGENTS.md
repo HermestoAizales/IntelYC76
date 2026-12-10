@@ -101,6 +101,15 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   now prefers priv 0x06 for 320x240. hw_test mode 11: 17 frames @ 2.8 FPS,
   0 dropped / 0 errors. Remaining 320x240 artifacts are sensor-side: CCD
   smear from bright windows + orange chroma fringing on high-contrast edges.
+- Default resolution revised to 160x136 (YC76_DEFAULT_RES_INDEX 0): the
+  priv-0x06 fix made 320x240 structurally correct (edge-corr 0.62, log
+  confirms "mode 11 set" in both players), but user re-test still called the
+  image distorted - at 320x240 the sensor's chroma fringing hits 4x the pixel
+  count on top of the 3 fps isoc ceiling. Offline renders prove the fringe/
+  smear are sensor-side in ALL modes (160x136 edge-corr 0.61, 176x144 0.62,
+  same complementary orange/teal edge fringe). 160x136 @ 11 fps is the
+  webcam-like default; 320x240 stays one registry value away
+  (HKCU\Software\YC76Webcam\Resolution = 2).
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),

@@ -177,9 +177,15 @@ static const yc76_resolution_t YC76_RESOLUTIONS[] = {
 /* Startup resolution when no registry override exists (see the Yc76Pin
    constructor: HKCU\Software\YC76Webcam\Resolution / \Format). MPC-BE and
    VLC expose no UI for a source filter's resolutions, so the pin's
-   compiled-in default is what the player sees; 320x240 is the
-   user-requested default (2026-12-10). */
-#define YC76_DEFAULT_RES_INDEX 2
+   compiled-in default is what the player sees.
+   2026-12-10 (revised): default is 0 = 160x136. The user asked for
+   320x240 (index 2) and it works (mode 11, priv 0x06), but on this 1997
+   CCD 320x240 costs 3 fps (USB isoc ceiling) and shows the sensor's
+   chroma fringing on every high-contrast edge at 4x the pixel count -
+   the player screenshots read as "distorted". 160x136 delivers the same
+   scene at 11 fps and looks webcam-like. 320x240 remains one registry
+   value away: HKCU\Software\YC76Webcam\Resolution = 2. */
+#define YC76_DEFAULT_RES_INDEX 0
 
 /* 100ns ticks per second */
 #define YC76_TICKS_PER_SEC   10000000L
