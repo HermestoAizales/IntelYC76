@@ -207,6 +207,25 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   Staged DLL: %TEMP%\opencode\yc76-stage\ - copy to
   dshow\build\Release\ once OBS is closed, then re-test OBS + VLC
   regression.
+- Policy-v2 regression test (tests/smoke_policy.cpp, 2026-12-10):
+  COM-level gate without camera/OBS/graph. Builds against the project's
+  ds99.h (/I..\dshow) with locally defined media GUIDs (reduced SDK has
+  no strmiids.h; the DLL's IID_IAMStreamConfig resolves to C6E13340,
+  proven by strmiids.lib byte-search + live trace) and a verbatim
+  VIDEOINFOHEADER copy from um\amvideo.h. Checks: basics (exports,
+  DllGetClassObject, CreateInstance, EnumPins, pin QI C6E13340),
+  P1 GetFormat reference, P2 SetFormat(other format, same res) MUST be
+  APPLIED (the OBS path), P3 SetFormat(other resolution) stays S_OK +
+  IGNORED (before/after SameType compare - state-independent, so it
+  passes on v1 too), P4 reference restored, P5 6 x VIDEO_STREAM_CONFIG_
+  CAPS + rotation index 0 = configured. Build: cl /EHsc /MD /O2 /W3
+  /I..\dshow smoke_policy.cpp /link ole32.lib /OUT:smoke_policy.exe;
+  run: smoke_policy.exe [dll-path]. Verified 2026-12-10: staged v2 DLL
+  = 19/19 PASS (exit 0); negative control against the still-registered
+  v1 DLL = exactly 1 FAIL (P2 format change APPLIED, exit 1) - the test
+  discriminates v1 from v2 precisely. Allocation note: the test's
+  AM_MEDIA_TYPE structs live on the stack; only pbFormat blocks are
+  CoTaskMemAlloc'd (free those, never the struct itself).
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),
