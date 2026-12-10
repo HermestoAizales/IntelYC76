@@ -107,8 +107,12 @@ static const yc76_mode_t yc76_modes[] = {
     { "176x144",   176, 144, 144, 0x02, 176 * 144 * 3 / 2 },
     { "176x144",   176, 144, 144, 0x03, 176 * 144 * 3 / 2 },
     { "176x144b",  176, 144, 144, 0x04, 176 * 144 * 3 / 2 },
+    /* 320x240 priv variants, verified 2026-12-10 on raw captures: 0x05
+       (idx 10) delivers chroma as vertical hue columns (edge-corr 0.04);
+       0x06 (idx 11) delivers natural chroma (edge-corr 0.62). The DShow
+       pin selects 0x06 for 320x240 (FindModeForFormat). */
     { "320x240",   320, 240, 240, 0x05, 320 * 240 * 3 / 2 },
-    { "320x240",   320, 240, 240, 0x06, 320 * 240 * 3 / 2 },
+    { "320x240",   320, 240, 240, 0x06, 320 * 240 * 3 / 2 }, /* preferred */
 };
 
 #define YC76_NUM_MODES (sizeof(yc76_modes) / sizeof(yc76_modes[0]))

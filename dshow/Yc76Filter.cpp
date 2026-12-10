@@ -1824,10 +1824,19 @@ HRESULT Yc76Pin::FindModeForFormat(uint8_t *pModeIndex) const
        modes 2 AND 3. Prefer the validated default (mode 3, priv 0x0A):
        the 120-row 160-wide variants (modes 0/1/4) are not 16x16-block
        aligned and produce a distorted image. For non-default sizes the
-       first matching mode wins (176x144 -> 5, 320x240 -> 10). */
+       first matching mode wins (176x144 -> 5), with one exception:
+       320x240 has two priv variants (0x05 = idx 10, 0x06 = idx 11).
+       Verified 2026-12-10 on raw captures: priv 0x05 delivers chroma as
+       vertical hue columns (chroma-edge/luma-edge correlation 0.04),
+       priv 0x06 delivers natural chroma (correlation 0.62, same as the
+       validated 160x136 reference at 0.61). Prefer priv 0x06. */
     int firstMatch = -1;
     for (int i = 0; i < (int)YC76_NUM_MODES; i++) {
         if (yc76_modes[i].width == m_width && yc76_modes[i].actual_height == m_height) {
+            if (yc76_modes[i].priv == 0x06) {
+                *pModeIndex = (uint8_t)i;
+                return S_OK;
+            }
             if (i == (int)YC76_DEFAULT_MODE) {
                 *pModeIndex = (uint8_t)i;
                 return S_OK;

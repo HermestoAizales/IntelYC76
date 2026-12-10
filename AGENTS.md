@@ -92,6 +92,15 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   1=176x144, 2=320x240) and Format (REG_DWORD: 0=YUY2, 1=YV12).
 - hw_test 2026-12-10: mode 3 = 57 frames @ 11.4 FPS, mode 10 = 18 frames
   @ 3.0 FPS, both 0 dropped / 0 errors. smoke_test: 0 failures.
+- 320x240 CHROMA BUG FIXED via priv register: player screenshots (VLC/MPC-BE)
+  showed vertical hue columns; offline render of raw mode-10 frames matched
+  them exactly, so the defect was in the camera data, not the DShow path.
+  Brute-force over chroma placements (lin/colmaj/tiles) + edge-corr scoring:
+  priv 0x05 (mode idx 10) edge-corr 0.04 (chroma = hue columns), priv 0x06
+  (idx 11) edge-corr 0.62 = natural (160x136 ref: 0.61). FindModeForFormat
+  now prefers priv 0x06 for 320x240. hw_test mode 11: 17 frames @ 2.8 FPS,
+  0 dropped / 0 errors. Remaining 320x240 artifacts are sensor-side: CCD
+  smear from bright windows + orange chroma fringing on high-contrast edges.
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),

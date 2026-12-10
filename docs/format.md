@@ -160,3 +160,18 @@ selects the DESTINATION plane order (YVU vs YUV), not the source chunk order.
 - De-interleaved planes: Y ≈ 16 (black) and U/V ≈ 128 (neutral) in a
   dark scene ✓ (see "Verified on Hardware" above)
 - No header present in USB data stream ✓
+
+## Mode / priv register (register 0x08), verified 2026-12-10
+
+320x240 has two priv variants in gspca_konica.c: 0x05 and 0x06. Raw-capture
+comparison of the same scene (chroma-edge vs downsampled luma-edge
+correlation):
+
+| priv | mode idx | edge-corr | verdict |
+|------|----------|-----------|---------|
+| 0x05 | 10       | 0.04      | chroma delivered as vertical hue columns |
+| 0x06 | 11       | 0.62      | natural chroma (160x136 reference: 0.61) |
+
+The DShow pin (FindModeForFormat) therefore selects priv 0x06 for 320x240.
+Linear chunk geometry is correct for BOTH priv variants and for 160x136;
+the priv 0x05 defect is in the camera's chroma path, not in the decode.
