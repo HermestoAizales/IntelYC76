@@ -354,11 +354,14 @@ static void Log(const char *fmt, ...)
 
     /* Retry the open: a tailing viewer or AV scan can hold the file
      * for milliseconds (2026-12-10 hanghunt lost ~5 of 6 log lines to
-     * exactly this). 3 attempts, short kernel32-Sleep backoff - Sleep
-     * takes no loader lock, so this stays DllMain-safe. */
+     * exactly this; the 17:15 MPC-BE hang window lost EVERY line, so
+     * the early failure left no trace at all). 6 attempts with growing
+     * backoff (~620 ms worst case) - Sleep takes no loader lock, so
+     * this stays DllMain-safe. */
     HANDLE h = INVALID_HANDLE_VALUE;
     int attempt;
-    for (attempt = 0; attempt < 3; attempt++) {
+    static const int backoff_ms[] = { 5, 15, 50, 150, 400 };
+    for (attempt = 0; attempt < 6; attempt++) {
         h = CreateFileW(
             L"C:\\Users\\hesa\\AppData\\Local\\Temp\\opencode\\fgproxy.log",
             FILE_APPEND_DATA,
@@ -366,7 +369,8 @@ static void Log(const char *fmt, ...)
             NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE)
             break;
-        Sleep(attempt == 0 ? 5 : 15);
+        if (attempt < 5)
+            Sleep(backoff_ms[attempt]);
     }
     if (h == INVALID_HANDLE_VALUE)
         return; /* still blind on this line, but rare */

@@ -39,21 +39,64 @@
  * These log lines pinpoint which stage of the activation dies in the
  * failing process. Temporary: strip before shipping.
  * ======================================================================== */
+/* Hardened 2026-12-10: the old fopen/vfprintf logger carried no
+ * pid/timestamp (sessions could not be attributed across processes or
+ * correlated with fgproxy.log) and had no retry - a tailing viewer or
+ * AV scan holding the file silently dropped lines (the same loss
+ * fgproxy documents). Now mirrors fgproxy's Log(): one vsnprintf into
+ * a stack buffer, ONE WriteFile under FILE_APPEND_DATA (the OS appends
+ * atomically per write), FlushFileBuffers so lines survive a hang/kill
+ * of the process, 6 open attempts with growing backoff (~620 ms worst
+ * case). DllMain-safe: CreateFileW/WriteFile/GetLocalTime/Sleep do not
+ * load DLLs and never take the loader lock, so calling this from
+ * DllMain under the loader lock stays legal. */
 static void Yc76Log(const char *fmt, ...)
 {
-    static FILE *f = NULL;
-    if (!f) {
-        f = fopen("C:\\Users\\hesa\\AppData\\Local\\Temp\\opencode\\yc76.log",
-                  "a");
-        if (!f)
-            return;
-    }
+    char buf[2048];
+    int n;
+    SYSTEMTIME st;
     va_list ap;
+
+    GetLocalTime(&st);
+    n = _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+        "[yc76 %02u:%02u:%02u.%03u pid=%lu tid=%lu] ",
+        (unsigned)st.wHour, (unsigned)st.wMinute,
+        (unsigned)st.wSecond, (unsigned)st.wMilliseconds,
+        (unsigned long)GetCurrentProcessId(),
+        (unsigned long)GetCurrentThreadId());
+    if (n < 0)
+        return;
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
+    n += _vsnprintf_s(buf + n, sizeof(buf) - n, _TRUNCATE, fmt, ap);
     va_end(ap);
-    fputc('\n', f);
-    fflush(f);
+    if (n < 0)
+        return;
+    /* Callers pass messages WITHOUT a trailing newline (unlike fgproxy,
+     * whose callers embed \n); the old logger added one via fputc. Match
+     * that so each call lands on its own line. */
+    if (n < (int)sizeof(buf) - 1)
+        buf[n++] = '\n';
+
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int attempt;
+    static const int backoff_ms[] = { 5, 15, 50, 150, 400 };
+    for (attempt = 0; attempt < 6; attempt++) {
+        h = CreateFileW(
+            L"C:\\Users\\hesa\\AppData\\Local\\Temp\\opencode\\yc76.log",
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE)
+            break;
+        if (attempt < 5)
+            Sleep(backoff_ms[attempt]);
+    }
+    if (h == INVALID_HANDLE_VALUE)
+        return; /* still blind on this line, but rare */
+    DWORD written = 0;
+    WriteFile(h, buf, (DWORD)n, &written, NULL);
+    FlushFileBuffers(h);
+    CloseHandle(h);
 }
 
 static void Yc76LogGuid(const char *tag, const GUID &g)
