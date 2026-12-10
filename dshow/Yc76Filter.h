@@ -190,6 +190,21 @@ static const yc76_resolution_t YC76_RESOLUTIONS[] = {
 /* 100ns ticks per second */
 #define YC76_TICKS_PER_SEC   10000000L
 
+/* FillBuffer stall guard (2026-12-10 hang fix): a live source waits
+   indefinitely for frames, but "indefinitely" must stay BOUNDED per
+   FillBuffer call. The 100 ms wait chunks only bound the wait - the
+   base class runs CheckRequest between FillBuffer calls, never inside
+   one, so a stream that stops producing frames would wedge the worker
+   thread here forever: CMD_STOP/CMD_EXIT could never be processed and
+   every graph close would hang in CSourceStream::Inactive -> Stop ->
+   CallWorker (the OBS AppHangB1 of 2026-12-10 23:02). After this many
+   ms without a frame FillBuffer returns S_FALSE (EOS); DoBuffer-
+   ProcessingLoop then unwinds to the command loop and the whole
+   Stop/Exit/Close chain completes. The window dwarfs the slowest
+   mode's frame interval (320x240 @ 3 fps = 333 ms) plus the post-
+   stream-on warm-up transient, so it never fires on a live stream. */
+#define YC76_FILL_STALL_TIMEOUT_MS 5000
+
 /* Camera adjustments use the standard IAMVideoProcAmp face
    (C6E13360-30AC-11D0-A18C-00A0C9118956) with the SDK's VideoProcAmp_*
    property numbers (strmif.h: Brightness/Contrast/Saturation/Sharpness/
@@ -308,6 +323,14 @@ private:
     /* USB device state (owned here, driven by OnThreadCreate/Destroy) */
     yc76_dev_t m_dev;
     BOOL m_bUsbStarted;
+    /* TRUE once THIS instance registered the global frame callback
+       (OTC step 6). The callback is global in yc76_stream.c, so
+       Teardown may only clear what THIS instance registered -
+       throw-away enumeration instances (usb_started=0) must never
+       clear a concurrent stream's callback (2026-12-10 frame-death
+       bug: an enumeration burst's teardown stopped frame delivery
+       mid-session, which then wedged graph close). */
+    BOOL m_bCallbackSet;
 
     /* Frame delivery state */
     CCritSec m_csQueue;

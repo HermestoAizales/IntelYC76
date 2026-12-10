@@ -709,9 +709,22 @@ void Yc76Pin::EnumEntry(int iIndex, int *pResIndex, int *pFmtIndex) const
 
 void Yc76Pin::Teardown(void)
 {
-    Yc76Log("Teardown enter usb_started=%d", (int)m_bUsbStarted);
-    /* Detach the callback first so no frame can arrive after teardown */
-    yc76_set_frame_callback(NULL, NULL);
+    Yc76Log("Teardown enter usb_started=%d callback_set=%d",
+            (int)m_bUsbStarted, (int)m_bCallbackSet);
+    /* Detach the callback first so no frame can arrive after teardown.
+     *
+     * The callback is GLOBAL in the USB layer (yc76_stream.c
+     * g_frame_cb). Clearing it unconditionally here would also kill a
+     * CONCURRENT streaming instance's callback: throw-away enumeration
+     * instances (filter enumeration / QI bursts, usb_started=0, OTC
+     * never ran) hit ~Yc76Pin -> Teardown while the player streams,
+     * and their clear silently stopped frame delivery mid-session (the
+     * 2026-12-10 23:02 "frames died" bug that preceded the OBS hang).
+     * Only THIS instance may clear what IT registered. */
+    if (m_bCallbackSet) {
+        yc76_set_frame_callback(NULL, NULL);
+        m_bCallbackSet = FALSE;
+    }
 
     if (m_bUsbStarted) {
         yc76_stop_stream(&m_dev);
@@ -759,6 +772,7 @@ Yc76Pin::Yc76Pin(HRESULT *phr, CSource *pFilter) :
     m_rtFrameLength(YC76_TICKS_PER_SEC /
                       YC76_RESOLUTIONS[YC76_DEFAULT_RES_INDEX].fps),
     m_bUsbStarted(FALSE),
+    m_bCallbackSet(FALSE),
     m_hFrameEvent(NULL),
     m_bNewFrame(FALSE),
     m_frameBuffer(NULL),
@@ -1584,12 +1598,31 @@ HRESULT Yc76Pin::FillBuffer(IMediaSample *pSamp)
      * "frame not ready yet" as "stream over" and killed the push loop
      * on its very first iteration (the "0 samples delivered" bug).
      *
-     * A live source waits indefinitely, in bounded chunks, so the loop
-     * stays responsive to graph commands. Only a real teardown
-     * (m_bUsbStarted cleared by Teardown) ends the stream. */
+     * A live source waits in bounded 100 ms chunks - but those chunks
+     * only bound the WAIT, not the loop: CheckRequest runs between
+     * FillBuffer calls, never inside one, so a stream that stops
+     * producing frames would keep the worker here forever. The stall
+     * guard below is the real escape hatch (2026-12-10 hang fix):
+     * without a frame for YC76_FILL_STALL_TIMEOUT_MS the pipe is dead
+     * (global callback cleared by another instance, or the WinUSB isoc
+     * transfers stalled - a documented long-run instability) and
+     * waiting forever would wedge the worker thread inside FillBuffer:
+     * the base class never reaches GetRequest, CMD_STOP/CMD_EXIT are
+     * never processed and every graph close hangs in
+     * CSourceStream::Inactive -> Stop -> CallWorker. Return S_FALSE
+     * (EOS) instead: DoBufferProcessingLoop unwinds to the command
+     * loop, Stop/Exit/Close complete and Teardown runs. */
+    ULONGLONG tFillEnter = GetTickCount64();
     for (;;) {
         if (!m_bUsbStarted) {
             ::fprintf(stderr, "[bc] Yc76 FillBuffer S_FALSE: stopped\n");
+            return S_FALSE;
+        }
+        if (GetTickCount64() - tFillEnter >= YC76_FILL_STALL_TIMEOUT_MS) {
+            Yc76Log("FillBuffer: STALL - no frame for %d ms, S_FALSE (EOS)",
+                    YC76_FILL_STALL_TIMEOUT_MS);
+            ::fprintf(stderr, "[bc] Yc76 FillBuffer S_FALSE: stall %d ms\n",
+                      YC76_FILL_STALL_TIMEOUT_MS);
             return S_FALSE;
         }
         waitResult = WaitForSingleObject(m_hFrameEvent, 100);
@@ -1754,8 +1787,11 @@ HRESULT Yc76Pin::OnThreadCreate(void)
     }
     Yc76Log("OTC 6: usb stream started");
 
-    /* 6. Register the frame callback */
+    /* 6. Register the frame callback. m_bCallbackSet records the
+       ownership: Teardown may only clear the global callback when THIS
+       instance registered it (see Teardown). */
     yc76_set_frame_callback(&Yc76Pin::FrameCallback, this);
+    m_bCallbackSet = TRUE;
     m_bUsbStarted = TRUE;
 
     Yc76Log("OTC 7: callback registered, S_OK");

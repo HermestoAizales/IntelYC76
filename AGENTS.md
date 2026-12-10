@@ -322,6 +322,49 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   AM_MEDIA_TYPE structs live on the stack; only pbFormat blocks are
   CoTaskMemAlloc'd (free those, never the struct itself).
 
+- Hang fix + frame-death fix (2026-12-10, OBS AppHangB1 session
+  23-01-32): the OBS shutdown hang ("Shutting down" 23:02:53 ->
+  AppHangB1 kill 23:03:21) and the frames dying mid-session before
+  it were traced to TWO code-verified bugs:
+  (1) FRAME DEATH: the frame callback is GLOBAL in yc76_stream.c
+  (g_frame_cb) and Yc76Pin::Teardown cleared it UNCONDITIONALLY.
+  Every throw-away enumeration instance (~Yc76Pin -> Teardown,
+  usb_started=0, OTC never ran - e.g. the OBS UI device-enumeration
+  bursts) killed the callback of the actively streaming instance.
+  Timeline proof (yc76.log + OBS log): the enumeration burst at
+  23:02:00.8 coincides to the millisecond with the last frame of
+  the 176x144 session, 23:02:00.833. The earlier 160->176 switch
+  survived only because frames were still flowing when the new
+  OTC re-registered the callback.
+  (2) HANG: FillBuffer waited for frames in an endless 100 ms-chunk
+  loop checking only m_bUsbStarted - which only Teardown clears,
+  and Teardown runs in OnThreadDestroy AFTER the command loop that
+  the wedged worker never reaches (circular). CheckRequest runs
+  BETWEEN FillBuffer calls, never inside one, so
+  CSourceStream::Inactive -> Stop -> CallWorker(CMD_STOP) waited on
+  a worker stuck in FillBuffer forever -> EVERY graph close hung
+  (this is also why the 320x240 attempt "delivered nothing": the
+  previous 176x144 instance's graph close never finished).
+  Fixes: (a) m_bCallbackSet ownership flag - OTC step 6 sets it,
+  Teardown clears the global callback ONLY if THIS instance
+  registered it; throw-away instances leave it alone. Teardown now
+  logs "callback_set=%d" so the log shows the decision.
+  (b) FillBuffer stall guard YC76_FILL_STALL_TIMEOUT_MS (5000 ms):
+  no frame for 5 s -> log "FillBuffer: STALL" + S_FALSE (EOS);
+  DoBufferProcessingLoop then unwinds to the command loop and
+  Stop/Exit/Close complete. The window dwarfs the slowest mode's
+  frame interval (320x240 @ 3 fps = 333 ms) plus the post-stream-on
+  warm-up transient, so it never fires on a live stream. Worst-case
+  graph close is now bounded (~5 s stall + ~1.5 s yc76_stop_stream)
+  instead of infinite. The documented WinUSB isoc long-run
+  instability (transfers stopping after ~300-400 resubmits) stays a
+  watch item - the guard converts it from a hang into a bounded EOS.
+  Built IN PLACE (no player held the DLL; registered path = build
+  output), build green (only known warnings), smoke_test 0
+  failures, smoke_policy 0 failures. Awaiting user re-test: OBS
+  320x240 + 176x144 switching + clean shutdown (no AppHangB1),
+  VLC/MPC-BE regression.
+
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),
 ctinfo/enumeration on Linux ARM64.
