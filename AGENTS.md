@@ -124,6 +124,21 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   init ("OTC 4b: VPA defaults applied"): players only QUERY ProcAmp defaults
   (GetRange/Get), they never write them, so hardware kept stale experiment
   values and contradicted the documented defaults.
+- Full configuration surface (2026-12-10, user request: MPC-BE/VLC show no
+  ProcAmp UI): HKCU\Software\YC76Webcam now carries ALL five ProcAmp controls
+  (Brightness/Contrast/Saturation/Sharpness/WhiteBalance, REG_DWORD, native
+  0..9 / 0..33 ranges) next to Resolution/Format. Filter reads them at OTC 4b,
+  VpaGet falls back to them while the device is closed, and VpaSet persists
+  app-side changes back - cfg tool and ProcAmp-aware apps stay in sync.
+- cfg/Yc76Cfg.cs + cfg/build_cfg.bat: WinForms config tool (compiled with the
+  in-box .NET Framework csc.exe, no SDK), sliders for the five controls plus
+  resolution/format combos; "Von Kamera lesen" and live "Anwenden" go through
+  libusb P/Invoke with the gspca off->write->on sequence and only work while
+  no player holds the camera, otherwise registry-only ("gilt ab nächstem
+  Player-Start"). yc76cfg.exe verified to launch (GUI up, no crash).
+- NOTE: rebuilding yc76filter.dll needs MPC-BE closed - Windows locks the
+  loaded image (LNK1104). The registered DLL on disk lags the source until
+  the player is restarted once with it closed.
 
 ### Historical (2026-06-25)
 See git log for the Linux-era items: V4L2 capture (115,200-byte YUV420 frames),

@@ -1199,15 +1199,50 @@ typedef struct {
     long    property;   /* VideoProcAmp_* (strmif.h) */
     uint8_t reg;
     long    min, max, def;
+    const wchar_t *cfgName;   /* HKCU\Software\YC76Webcam\<cfgName>, REG_DWORD */
 } Yc76VpaRange;
 
 static const Yc76VpaRange YC76_VPA_RANGES[] = {
-    { VideoProcAmp_Brightness,   YC76_REG_BRIGHTNESS, YC76_BRIGHT_MIN,   YC76_BRIGHT_MAX,   YC76_BRIGHT_DEFAULT   },
-    { VideoProcAmp_Contrast,     YC76_REG_CONTRAST,   YC76_CONTRAST_MIN, YC76_CONTRAST_MAX, YC76_CONTRAST_DEFAULT },
-    { VideoProcAmp_Saturation,   YC76_REG_SATURATION, YC76_SAT_MIN,      YC76_SAT_MAX,      YC76_SAT_DEFAULT      },
-    { VideoProcAmp_Sharpness,    YC76_REG_SHARPNESS,  YC76_SHARP_MIN,    YC76_SHARP_MAX,    YC76_SHARP_DEFAULT    },
-    { VideoProcAmp_WhiteBalance, YC76_REG_WHITEBAL,   YC76_WB_MIN,       YC76_WB_MAX,       YC76_WB_DEFAULT       },
+    { VideoProcAmp_Brightness,   YC76_REG_BRIGHTNESS, YC76_BRIGHT_MIN,   YC76_BRIGHT_MAX,   YC76_BRIGHT_DEFAULT,   L"Brightness"   },
+    { VideoProcAmp_Contrast,     YC76_REG_CONTRAST,   YC76_CONTRAST_MIN, YC76_CONTRAST_MAX, YC76_CONTRAST_DEFAULT, L"Contrast"     },
+    { VideoProcAmp_Saturation,   YC76_REG_SATURATION, YC76_SAT_MIN,      YC76_SAT_MAX,      YC76_SAT_DEFAULT,      L"Saturation"   },
+    { VideoProcAmp_Sharpness,    YC76_REG_SHARPNESS,  YC76_SHARP_MIN,    YC76_SHARP_MAX,    YC76_SHARP_DEFAULT,    L"Sharpness"    },
+    { VideoProcAmp_WhiteBalance, YC76_REG_WHITEBAL,   YC76_WB_MIN,       YC76_WB_MAX,       YC76_WB_DEFAULT,       L"WhiteBalance" },
 };
+
+/* Registry-backed configuration (2026-12-10): MPC-BE / VLC show no UI for
+   a source filter's ProcAmp values, so HKCU\Software\YC76Webcam carries the
+   user's choices next to Resolution/Format. The filter applies them at
+   init (step 3b), reports them through VpaGet while the device is closed,
+   and VpaSet persists app-side changes back, so "cfg tool" and any
+   ProcAmp-aware app stay in sync across restarts. Missing or out-of-range
+   values fall back to the compiled-in default. */
+static long Yc76CfgReadLong(const wchar_t *name, long def, long min, long max)
+{
+    HKEY hKey;
+    DWORD val = 0, type = 0, cb = sizeof(val);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\YC76Webcam", 0,
+                      KEY_READ, &hKey) != ERROR_SUCCESS)
+        return def;
+    if (RegQueryValueExW(hKey, name, NULL, &type, (BYTE *)&val, &cb) != ERROR_SUCCESS ||
+        type != REG_DWORD || (long)val < min || (long)val > max) {
+        RegCloseKey(hKey);
+        return def;
+    }
+    RegCloseKey(hKey);
+    return (long)val;
+}
+
+static void Yc76CfgWriteLong(const wchar_t *name, long value)
+{
+    HKEY hKey;
+    DWORD val = (DWORD)value;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\YC76Webcam", 0, NULL,
+                        0, KEY_WRITE | KEY_WOW64_64KEY, NULL, &hKey, NULL) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(hKey, name, 0, REG_DWORD, (const BYTE *)&val, sizeof(val));
+    RegCloseKey(hKey);
+}
 
 static const Yc76VpaRange *Yc76VpaLookup(long property)
 {
@@ -1257,6 +1292,8 @@ STDMETHODIMP Yc76Pin::Set(long Property, long lValue, long Flags)
         ret = yc76_reg_write(&m_dev, (uint8_t)lValue, r->reg);
     if (ret == YC76_OK)
         ret = yc76_set_stream(&m_dev, 1);
+    if (ret == YC76_OK)
+        Yc76CfgWriteLong(r->cfgName, lValue);   /* persist app-side change */
     Yc76Log("procamp Set prop=%d reg=0x%02x val=%d ret=%d",
             (int)Property, (int)r->reg, (int)lValue, ret);
     return (ret == YC76_OK) ? S_OK : E_FAIL;
@@ -1281,8 +1318,9 @@ STDMETHODIMP Yc76Pin::Get(long Property, long *lValue, long *Flags)
         }
         Yc76Log("procamp Get prop=%d: reg read failed (%d), returning default", (int)Property, ret);
     }
-    /* Device not open (or read failed): report the compiled-in default. */
-    *lValue = r->def;
+    /* Device not open (or read failed): report the configured value
+       (registry override, else compiled-in default). */
+    *lValue = Yc76CfgReadLong(r->cfgName, r->def, r->min, r->max);
     return S_OK;
 }
 
@@ -1464,11 +1502,15 @@ HRESULT Yc76Pin::OnThreadCreate(void)
        QUERY ProcAmp defaults (GetRange/Get); they never write them, so
        without this the camera keeps whatever a previous experiment left
        behind and the first image contradicts the documented defaults.
+       Values come from HKCU\Software\YC76Webcam (cfg tool / ProcAmp apps)
+       with the compiled-in default as fallback.
        Register writes before stream-on are safe; the off->write->on
        sequence in VpaSet() is only needed while isoc URBs are in flight. */
     for (size_t vi = 0; vi < sizeof(YC76_VPA_RANGES) / sizeof(YC76_VPA_RANGES[0]); vi++) {
-        yc76_reg_write(&m_dev, (uint8_t)YC76_VPA_RANGES[vi].def,
-                       YC76_VPA_RANGES[vi].reg);
+        const Yc76VpaRange *r = &YC76_VPA_RANGES[vi];
+        long val = Yc76CfgReadLong(r->cfgName, r->def, r->min, r->max);
+        yc76_reg_write(&m_dev, (uint8_t)val, r->reg);
+        Yc76Log("OTC 4b: %s = %ld (reg 0x%02x)", r->cfgName, val, (int)r->reg);
     }
     Yc76Log("OTC 4b: VPA defaults applied");
 
