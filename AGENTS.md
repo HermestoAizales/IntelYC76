@@ -143,7 +143,8 @@ Develop a Windows 11 driver for the Intel YC76 / Konica Minolta Digital Color Ca
   since SUPERSEDED - the format half by policy v2, the resolution-
   is-the-contract half by policy v3 below - the logging/trace
   findings stand): the full
-  negotiation logging (commit 4054f19) + the VLC session trace (pid
+  negotiation logging (commit 9292112, formerly 4054f19 before the
+  2026-12-11 author-identity rewrite to HermestoAizales) + the VLC session trace (pid
   39588) proved the root cause: the 2026 quartz enumerates via
   GetStreamCaps, commits the enumerated types through SetFormat IN
   ORDER and keeps the LAST commit (VLC sweep: 160x136 YUY2 ->
